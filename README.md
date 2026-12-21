@@ -1,4 +1,4 @@
-# T-Engine4 Turbo (1.7.6)
+# xT-Engine4 Turbo (1.7.6)
 
 A performance-focused Windows build and C/C++ engine fork of **T-Engine4 (v1.7.6)** for *Tales of Maj'Eyal (ToME4)*.
 
@@ -11,12 +11,13 @@ Designed to work alongside [**Faster ToME4**](https://te4.org/games/addons/tome/
 1. **Native Vulkan 1.1 Backend & Unified RHI (`src/rhi/`)**
    - Implements a unified Rendering Hardware Interface supporting **Vulkan 1.1** (default on Vulkan-capable GPUs, preferring discrete GPUs) and **OpenGL 2.1+** (selectable via `--renderer auto|vulkan|opengl`).
    - Built-in **GLSL 1.10 → 450 / SPIR-V transpiler** (`glslang`) with `std140` layout reflection verification and an atomic on-disk cache (`%USERPROFILE%\T-Engine\4.0\shader_cache_vk\`), avoiding repeated shader compilation across launches.
-   - Uses `RGBA8 + D16_UNORM` offscreen rendering (half the depth VRAM of D32/D24S8), zero-copy row-pitched texture uploads (`GL_UNPACK_ALIGNMENT` / pitched staging), native NPOT textures (without the legacy 64 MB static scratch buffer), dirty-state filtering, and quad batching.
-2. **Modern Windowing, Audio & Frame Pacing (`src/main.c`, `src/music.c`)**
+   - Uses `RGBA8 + D16_UNORM` offscreen rendering (half the depth VRAM of D32/D24S8), a **16 MB GPU image memory sub-allocator** (keeping live `VkDeviceMemory` allocations well under NVIDIA's 4096 cap even with 10,000+ textures), **growable per-frame descriptor pools**, a **per-frame async staging ring** for stutter-free 2D texture uploads, zero-copy row-pitched uploads, native NPOT textures (without the legacy 64 MB static scratch buffer), dirty-state filtering, and quad batching.
+   - Disallows driver-forced exclusive fullscreen on Windows (`VK_EXT_full_screen_exclusive` / `VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT`) and hands off `oldSwapchain` during recreation for seamless borderless Alt-Tab.
+2. **Modern Windowing, Audio, Chinese IME & Input (`src/main.c`, `src/music.c`, `src/windows/manifest.xml`)**
    - Statically links **SDL2 2.30.10**, **SDL2_image (libpng)**, **SDL2_ttf**, and **OpenAL-Soft (WASAPI)** with zero extra runtime DLLs.
-   - True borderless fullscreen and in-place window/mode transitions without destroying the window or graphics context; HiDPI drawable sizing on both Vulkan and OpenGL.
-   - Microsecond-precision hybrid sleep + spin-wait frame pacer replacing coarse millisecond sleeps.
-   - Single-threaded OpenAL audio pipeline without redundant startup device enumeration.
+   - Embeds a **Per-Monitor-V2 DPI** & long-path manifest; enables Windows 11 immersive dark title bars; creates the initial window hidden until resolution setup finishes (eliminating startup resize flashes); uses in-place borderless/fullscreen transitions without recreating the window or GPU context; leaves desktop hardware gamma untouched when fullscreen shader gamma is active.
+   - **Smart Windows Chinese IME support**: detaches Win32 IME (`ImmAssociateContextEx`) outside free-text inputs while keeping `WM_CHAR` ASCII bindings (`>`, `<`, inventory hotkeys) working cleanly; re-attaches IME and tracks the candidate window to focused `Textbox` / `DebugConsole` widgets; splits multi-character UTF-8 IME commits per codepoint so backspace and CEF deduplication behave correctly.
+   - High-resolution mouse wheel / trackpad accumulation (`preciseX`/`preciseY` and `SDL_MOUSEWHEEL_FLIPPED`), microsecond-precision hybrid sleep + spin-wait frame pacer, optional `--fps <N>` / `TE4_FPS` cap, and single-threaded OpenAL audio without redundant startup device enumeration.
 3. **PhysFS ZIP Shared Handle, Bulk Directory Parser & Cross-Reboot LRU Cache (`src/physfs/archivers/zip.c`)**
    - Replaces per-entry OS file handles with a thread-safe persistent read-only handle per mounted archive, a single bulk read for the entire ZIP Central Directory, single 30-byte local header reads, and a 64 KB decompression buffer.
    - Caches small read-only ZIP entries (`<= 512 KB`, such as `.lua` scripts, entity definitions, and small tiles) in a cross-reboot 20 MB thread-safe LRU table keyed by archive metadata, entry hash, CRC, and sizes.
@@ -74,6 +75,8 @@ Windows 11, NVMe SSD, ToME4 1.7.6 with all 3 official DLCs + 10 addons:
 | Option / Variable | Description |
 | :--- | :--- |
 | `--renderer auto\|vulkan\|opengl` | Select graphics backend (`auto` prefers Vulkan 1.1 and falls back to OpenGL 2.1+). |
+| `--fps <N>` / `TE4_FPS=<N>` | Override active frame rate cap (15–500 FPS). |
+| `--vsync` | Enable vertical sync (`VK_PRESENT_MODE_FIFO_KHR` on Vulkan). |
 | `--vk-validation` | Enable Vulkan validation / `VK_EXT_debug_utils` messenger logging. |
 | `--no-steam` | Skip loading `te4-steam.dll` for offline/isolated runs. |
 | `--particle-threads <N>` / `TE4_PARTICLE_THREADS=<N>` | Override particle worker thread count (default `min(nb_cpus - 1, 4)`). |

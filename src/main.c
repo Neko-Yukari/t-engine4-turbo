@@ -53,7 +53,40 @@
 #include "runner/core.h"
 #ifdef SELFEXE_WINDOWS
 #include <windows.h>
+#include <imm.h>
 #include <io.h>
+#include "SDL_syswm.h"
+
+static HWND te4_get_hwnd(SDL_Window *win)
+{
+	if (!win) return NULL;
+	SDL_SysWMinfo wmi;
+	SDL_VERSION(&wmi.version);
+	if (SDL_GetWindowWMInfo(win, &wmi) && wmi.subsystem == SDL_SYSWM_WINDOWS) {
+		return wmi.info.win.window;
+	}
+	return NULL;
+}
+
+static void te4_apply_win32_dark_titlebar(SDL_Window *win)
+{
+	HWND hwnd = te4_get_hwnd(win);
+	if (!hwnd) return;
+	typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+	HMODULE dwm = LoadLibraryA("dwmapi.dll");
+	if (!dwm) return;
+	PFN_DwmSetWindowAttribute pfn = (PFN_DwmSetWindowAttribute)GetProcAddress(dwm, "DwmSetWindowAttribute");
+	if (pfn) {
+		BOOL dark = TRUE;
+		/* DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 20H1+/Win11), fallback 19 */
+		if (FAILED(pfn(hwnd, 20, &dark, sizeof(dark)))) {
+			pfn(hwnd, 19, &dark, sizeof(dark));
+		}
+	}
+	FreeLibrary(dwm);
+}
+#endif
+#ifdef SELFEXE_WINDOWS
 static LONG WINAPI te4_unhandled_exception_filter(EXCEPTION_POINTERS *ep)
 {
 	if (ep && ep->ExceptionRecord) {
@@ -162,6 +195,13 @@ static void te4_dump_screen_png(const char *path, int w, int h) {
 }
 static bool g_minimized = FALSE;
 static bool g_focused = TRUE;
+static bool s_win_shown = FALSE;
+static int g_override_fps = 0;
+#ifdef SELFEXE_WINDOWS
+static bool s_ime_attached = TRUE;
+static HWND s_ime_hwnd = NULL;
+static SDL_Rect s_last_ime_rect = { -1, -1, -1, -1 };
+#endif
 SDL_Window *window = NULL;
 SDL_Surface *windowIconSurface = NULL;
 SDL_GLContext maincontext = NULL; /* Unused when RHI manages context */
@@ -408,6 +448,110 @@ int event_filter(void *userdata, SDL_Event* event)
 
 extern SDL_Cursor *mouse_cursor;
 extern SDL_Cursor *mouse_cursor_down;
+#ifdef SELFEXE_WINDOWS
+static void te4_sync_ime_state(lua_State *Ls)
+{
+	HWND hwnd = te4_get_hwnd(window);
+	if (!hwnd) return;
+
+	bool want_ime = FALSE;
+	SDL_Rect ime_rect = { 0, g_win_h > 40 ? g_win_h - 40 : 0, g_win_w > 0 ? g_win_w : 1, 40 };
+
+	if (browsers_count > 0) {
+		want_ime = TRUE;
+	} else if (Ls != NULL && current_game != LUA_NOREF) {
+		int top = lua_gettop(Ls);
+		lua_rawgeti(Ls, LUA_REGISTRYINDEX, current_game);
+		if (lua_istable(Ls, -1)) {
+			lua_getfield(Ls, -1, "dialogs");
+			if (lua_istable(Ls, -1)) {
+				size_t n = lua_objlen(Ls, -1);
+				if (n > 0) {
+					lua_rawgeti(Ls, -1, (int)n);
+					if (lua_istable(Ls, -1)) {
+						lua_getfield(Ls, -1, "__CLASSNAME");
+						const char *dlg_cls = lua_isstring(Ls, -1) ? lua_tostring(Ls, -1) : NULL;
+						if (dlg_cls && strcmp(dlg_cls, "engine.DebugConsole") == 0) {
+							want_ime = TRUE;
+						}
+						lua_pop(Ls, 1);
+
+						if (!want_ime) {
+							lua_getfield(Ls, -1, "focus_ui");
+							if (lua_istable(Ls, -1)) {
+								lua_getfield(Ls, -1, "ui");
+								if (lua_istable(Ls, -1)) {
+									lua_getfield(Ls, -1, "__CLASSNAME");
+									const char *ui_cls = lua_isstring(Ls, -1) ? lua_tostring(Ls, -1) : NULL;
+									lua_pop(Ls, 1);
+									if (ui_cls && strcmp(ui_cls, "engine.ui.Textbox") == 0) {
+										want_ime = TRUE;
+										/* Compute candidate window position from dialog + textbox geometry */
+										double dx = 0, dy = 0, fx = 0, fy = 0, uw = 120, uh = 28;
+										lua_getfield(Ls, -3, "display_x");
+										if (lua_isnumber(Ls, -1)) dx = lua_tonumber(Ls, -1);
+										lua_pop(Ls, 1);
+										lua_getfield(Ls, -3, "display_y");
+										if (lua_isnumber(Ls, -1)) dy = lua_tonumber(Ls, -1);
+										lua_pop(Ls, 1);
+										lua_getfield(Ls, -2, "x");
+										if (lua_isnumber(Ls, -1)) fx = lua_tonumber(Ls, -1);
+										lua_pop(Ls, 1);
+										lua_getfield(Ls, -2, "y");
+										if (lua_isnumber(Ls, -1)) fy = lua_tonumber(Ls, -1);
+										lua_pop(Ls, 1);
+										lua_getfield(Ls, -1, "w");
+										if (lua_isnumber(Ls, -1)) uw = lua_tonumber(Ls, -1);
+										lua_pop(Ls, 1);
+										lua_getfield(Ls, -1, "h");
+										if (lua_isnumber(Ls, -1)) uh = lua_tonumber(Ls, -1);
+										lua_pop(Ls, 1);
+
+										int rx = (int)((dx + fx) * screen_zoom);
+										int ry = (int)((dy + fy) * screen_zoom);
+										int rw = (int)(uw * screen_zoom);
+										int rh = (int)(uh * screen_zoom);
+										if (rx < 0) rx = 0;
+										if (ry < 0) ry = 0;
+										if (rw < 1) rw = 1;
+										if (rh < 1) rh = 1;
+										if (g_win_w > 0 && rx >= g_win_w) rx = g_win_w - 1;
+										if (g_win_h > 0 && ry >= g_win_h) ry = g_win_h - 1;
+										ime_rect.x = rx;
+										ime_rect.y = ry;
+										ime_rect.w = rw;
+										ime_rect.h = rh;
+									}
+								}
+								lua_pop(Ls, 1); /* ui */
+							}
+							lua_pop(Ls, 1); /* focus_ui */
+						}
+					}
+					lua_pop(Ls, 1); /* top dialog */
+				}
+			}
+			lua_pop(Ls, 1); /* dialogs */
+		}
+		lua_settop(Ls, top);
+	}
+
+	/* Detach Win32 IME outside textboxes while keeping SDL_StartTextInput active for WM_CHAR ASCII binds */
+	if (hwnd != s_ime_hwnd || want_ime != s_ime_attached) {
+		ImmAssociateContextEx(hwnd, NULL, want_ime ? IACE_DEFAULT : 0);
+		s_ime_hwnd = hwnd;
+		s_ime_attached = want_ime;
+	}
+	if (want_ime && (ime_rect.x != s_last_ime_rect.x || ime_rect.y != s_last_ime_rect.y ||
+	                 ime_rect.w != s_last_ime_rect.w || ime_rect.h != s_last_ime_rect.h)) {
+		s_last_ime_rect = ime_rect;
+		SDL_SetTextInputRect(&ime_rect);
+	}
+}
+#else
+static void te4_sync_ime_state(lua_State *Ls) { (void)Ls; }
+#endif
+
 bool on_event(SDL_Event *event)
 {
 	switch (event->type) {
@@ -415,34 +559,45 @@ bool on_event(SDL_Event *event)
 		if (current_keyhandler != LUA_NOREF)
 		{
 			static Uint32 lastts = 0;
-			static char lastc = 0;
+			static char last_text[SDL_TEXTINPUTEVENT_TEXT_SIZE] = {0};
 			if (browsers_count) { // Somehow CEF3 makes keys sometime arrive duplicated, so prevent that here
-				if (event->text.timestamp == lastts) break;
-				if ((event->text.timestamp - lastts < 3) && (lastc == event->text.text[0])) break;
+				if (event->text.timestamp == lastts && strcmp(last_text, event->text.text) == 0) break;
+				if ((event->text.timestamp - lastts < 3) && strcmp(last_text, event->text.text) == 0) break;
 			}
 			lastts = event->text.timestamp;
-			lastc = event->text.text[0];
-
-			lua_rawgeti(L, LUA_REGISTRYINDEX, current_keyhandler);
-			lua_pushstring(L, "receiveKey");
-			lua_gettable(L, -2);
-			lua_remove(L, -2);
-			lua_rawgeti(L, LUA_REGISTRYINDEX, current_keyhandler);
-			lua_pushnumber(L, 0);
+			strncpy(last_text, event->text.text, sizeof(last_text) - 1);
+			last_text[sizeof(last_text) - 1] = '\0';
 
 			SDL_Keymod _pKeyState = SDL_GetModState();
-			lua_pushboolean(L, (_pKeyState & KMOD_CTRL) ? TRUE : FALSE);
-			lua_pushboolean(L, (_pKeyState & KMOD_SHIFT) ? TRUE : FALSE);
-			lua_pushboolean(L, (_pKeyState & KMOD_ALT) ? TRUE : FALSE);
-			lua_pushboolean(L, (_pKeyState & KMOD_GUI) ? TRUE : FALSE);
+			const unsigned char *p = (const unsigned char *)event->text.text;
+			while (*p) {
+				size_t cp_len = 1;
+				if ((*p & 0x80) == 0x00) cp_len = 1;
+				else if ((*p & 0xE0) == 0xC0 && p[1]) cp_len = 2;
+				else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) cp_len = 3;
+				else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) cp_len = 4;
 
-			lua_pushstring(L, event->text.text);
-			lua_pushboolean(L, FALSE);
-			lua_pushnil(L);
-			lua_pushnil(L);
-			lua_pushnumber(L, 0);
+				lua_rawgeti(L, LUA_REGISTRYINDEX, current_keyhandler);
+				lua_pushstring(L, "receiveKey");
+				lua_gettable(L, -2);
+				lua_remove(L, -2);
+				lua_rawgeti(L, LUA_REGISTRYINDEX, current_keyhandler);
+				lua_pushnumber(L, 0);
 
-			docall(L, 11, 0);
+				lua_pushboolean(L, (_pKeyState & KMOD_CTRL) ? TRUE : FALSE);
+				lua_pushboolean(L, (_pKeyState & KMOD_SHIFT) ? TRUE : FALSE);
+				lua_pushboolean(L, (_pKeyState & KMOD_ALT) ? TRUE : FALSE);
+				lua_pushboolean(L, (_pKeyState & KMOD_GUI) ? TRUE : FALSE);
+
+				lua_pushlstring(L, (const char *)p, cp_len);
+				lua_pushboolean(L, FALSE);
+				lua_pushnil(L);
+				lua_pushnil(L);
+				lua_pushnumber(L, 0);
+
+				docall(L, 11, 0);
+				p += cp_len;
+			}
 		}
 		return TRUE;
 	case SDL_KEYDOWN:
@@ -544,26 +699,55 @@ bool on_event(SDL_Event *event)
 	case SDL_MOUSEWHEEL:
 		if (current_mousehandler != LUA_NOREF)
 		{
+			static float wheel_acc_y = 0.0f;
+			static float wheel_acc_x = 0.0f;
+			static Uint32 last_wheel_ms = 0;
+			Uint32 now_ms = SDL_GetTicks();
+			if (now_ms - last_wheel_ms > 400) {
+				wheel_acc_y = 0.0f;
+				wheel_acc_x = 0.0f;
+			}
+			last_wheel_ms = now_ms;
+
+			float dy = event->wheel.preciseY;
+			float dx = event->wheel.preciseX;
+			if (dy == 0.0f && dx == 0.0f) {
+				dy = (float)event->wheel.y;
+				dx = (float)event->wheel.x;
+			}
+			if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+				dy = -dy;
+				dx = -dx;
+			}
+			if ((dy > 0.0f && wheel_acc_y < 0.0f) || (dy < 0.0f && wheel_acc_y > 0.0f)) wheel_acc_y = 0.0f;
+			if ((dx > 0.0f && wheel_acc_x < 0.0f) || (dx < 0.0f && wheel_acc_x > 0.0f)) wheel_acc_x = 0.0f;
+			wheel_acc_y += dy;
+			wheel_acc_x += dx;
+
 			int x = 0, y = 0;
 			SDL_GetMouseState(&x, &y);
 
-			int i;
-			for (i = 0; i <= 1; i++)
-			{
-				lua_rawgeti(L, LUA_REGISTRYINDEX, current_mousehandler);
-				lua_pushstring(L, "receiveMouse");
-				lua_gettable(L, -2);
-				lua_remove(L, -2);
-				lua_rawgeti(L, LUA_REGISTRYINDEX, current_mousehandler);
-				if (event->wheel.y > 0) lua_pushstring(L, "wheelup");
-				else if (event->wheel.y < 0) lua_pushstring(L, "wheeldown");
-				else if (event->wheel.x > 0) lua_pushstring(L, "wheelleft");
-				else if (event->wheel.x < 0) lua_pushstring(L, "wheelright");
-				else lua_pushstring(L, "wheelnone");
-				lua_pushnumber(L, x / screen_zoom);
-				lua_pushnumber(L, y / screen_zoom);
-				lua_pushboolean(L, i);
-				docall(L, 5, 0);
+			int emitted = 0;
+			while (emitted < 5 && (wheel_acc_y >= 1.0f || wheel_acc_y <= -1.0f || wheel_acc_x >= 1.0f || wheel_acc_x <= -1.0f)) {
+				const char *btn = "wheelnone";
+				if (wheel_acc_y >= 1.0f) { btn = "wheelup"; wheel_acc_y -= 1.0f; }
+				else if (wheel_acc_y <= -1.0f) { btn = "wheeldown"; wheel_acc_y += 1.0f; }
+				else if (wheel_acc_x >= 1.0f) { btn = "wheelright"; wheel_acc_x -= 1.0f; }
+				else if (wheel_acc_x <= -1.0f) { btn = "wheelleft"; wheel_acc_x += 1.0f; }
+
+				for (int i = 0; i <= 1; i++) {
+					lua_rawgeti(L, LUA_REGISTRYINDEX, current_mousehandler);
+					lua_pushstring(L, "receiveMouse");
+					lua_gettable(L, -2);
+					lua_remove(L, -2);
+					lua_rawgeti(L, LUA_REGISTRYINDEX, current_mousehandler);
+					lua_pushstring(L, btn);
+					lua_pushnumber(L, x / screen_zoom);
+					lua_pushnumber(L, y / screen_zoom);
+					lua_pushboolean(L, i);
+					docall(L, 5, 0);
+				}
+				emitted++;
 			}
 		}
 		return TRUE;
@@ -835,6 +1019,12 @@ void on_redraw()
 	total_keyframes += step_kf;
 	call_draw(step_kf);
 
+	if (window && !s_win_shown) {
+		SDL_ShowWindow(window);
+		s_win_shown = TRUE;
+	}
+	te4_sync_ime_state(L);
+
 	switch (current_redraw_type)
 	{
 	case redraw_type_user_screenshot:
@@ -1028,6 +1218,7 @@ void setupRealtime(float freq)
 
 void setupDisplayTimer(int fps)
 {
+	if (g_override_fps > 0 && !g_minimized && g_focused) fps = g_override_fps;
 	if (fps < 1) fps = 1;
 	requested_fps = fps;
 	if (!s_perf_freq) s_perf_freq = SDL_GetPerformanceFrequency();
@@ -1128,7 +1319,7 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 
 	/* If there is no current window, we have to make one and initialize */
 	if (!window) {
-		Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI
+		Uint32 win_flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_ALLOW_HIGHDPI
 				| (!borderless && !fullscreen ? SDL_WINDOW_RESIZABLE : 0)
 				| (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
 				| (borderless ? SDL_WINDOW_BORDERLESS : 0);
@@ -1169,11 +1360,10 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 		windowIconSurface = IMG_Load_RW(PHYSFSRWOPS_openRead(WINDOW_ICON_PATH), TRUE);
 		if (windowIconSurface) SDL_SetWindowIcon(window, windowIconSurface);
 
-		if (!desktop_gamma_set) {
-			desktop_gamma = SDL_GetWindowBrightness(window);
-			desktop_gamma_set = TRUE;
-			printf("[GAMMA] Getting desktop gamma of %f\n", desktop_gamma);
-		}
+#ifdef SELFEXE_WINDOWS
+		te4_apply_win32_dark_titlebar(window);
+#endif
+		te4_sync_ime_state(L);
 	} else {
 		/* In-place transition: never destroy window or GL/VK context */
 		if (fullscreen != is_fullscreen) {
@@ -1191,6 +1381,16 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 				is_borderless = borderless;
 			}
 			SDL_SetWindowSize(window, w, h);
+			if (borderless && start_xpos == -1 && start_ypos == -1) {
+				SDL_DisplayMode dm;
+				if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && w == dm.w && h == dm.h) {
+					SDL_SetWindowPosition(window, 0, 0);
+				}
+			}
+		}
+		if (!s_win_shown) {
+			SDL_ShowWindow(window);
+			s_win_shown = TRUE;
 		}
 	}
 
@@ -1484,6 +1684,11 @@ int main(int argc, char *argv[])
 		if (env_nolog && atoi(env_nolog) != 0) no_log = TRUE;
 		const char *env_prof = getenv("TE4_PROFILE_BOOT");
 		if (env_prof && atoi(env_prof) != 0) profile_boot = TRUE;
+		const char *env_fps = getenv("TE4_FPS");
+		if (env_fps) {
+			int v = atoi(env_fps);
+			if (v >= 15 && v <= 500) g_override_fps = v;
+		}
 	}
 
 	// Parse arguments
@@ -1517,6 +1722,10 @@ int main(int argc, char *argv[])
 		if (!strncmp(arg, "--logtofile", 11)) logtofile = TRUE;
 		if (!strncmp(arg, "--no-web", 8)) no_web = TRUE;
 		if (!strncmp(arg, "--vsync", 7)) g_vsync = TRUE;
+		if (!strncmp(arg, "--fps", 5) && i + 1 < argc) {
+			int v = atoi(argv[++i]);
+			if (v >= 15 && v <= 500) g_override_fps = v;
+		}
 		if (!strncmp(arg, "--vk-validation", 15)) g_vk_validation = TRUE;
 		if (!strncmp(arg, "--dump-frame", 12) && i + 1 < argc) g_dump_frame_path = argv[++i];
 		if (!strncmp(arg, "--renderer", 10) && i + 1 < argc) {
@@ -1593,6 +1802,12 @@ int main(int argc, char *argv[])
 	}
 
 	// initialize engine and set up resolution and depth
+	SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+	SDL_SetHint(SDL_HINT_IME_INTERNAL_EDITING, "0");
+#ifdef SELFEXE_WINDOWS
+	SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+	SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "0");
+#endif
 	Uint32 flags = SDL_INIT_TIMER | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER;
 	if (SDL_Init (flags) < 0) {
 		printf("cannot initialize SDL: %s\n", SDL_GetError ());
@@ -1761,6 +1976,7 @@ int main(int argc, char *argv[])
 					g_minimized = FALSE;
 					SDL_SetModState(KMOD_NONE);
 					handleIdleTransition(0);
+					te4_sync_ime_state(L);
 					break;
 
 				case SDL_WINDOWEVENT_MINIMIZED:

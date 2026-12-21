@@ -51,15 +51,22 @@
 
 #define MAX_FRAMES_IN_FLIGHT 2
 #define MAX_SWAPCHAIN_IMAGES 8
-#define MAX_TEX_SLOTS        8192
+#define MAX_TEX_SLOTS        16384
 #define MAX_FBO_SLOTS        64
 #define MAX_SHADER_SLOTS     512
 #define MAX_PROG_SLOTS       512
-#define MAX_PIPELINE_SLOTS   512
+#define MAX_PIPELINE_SLOTS   2048
 #define MAX_SAMPLER_SLOTS    16
 #define MAX_RETIRED_PER_FRAME 4096
+#define MAX_MEM_BLOCKS       64
+#define MEM_BLOCK_SIZE       (16u * 1024u * 1024u)
+#define MAX_FREE_RANGES      2048
+#define MAX_EXTRA_DESC_POOLS 16
+#define DESC_POOL_SETS       8192
 #define VERT_RING_INIT_BYTES (1024 * 1024)
 #define UBO_RING_INIT_BYTES  (256 * 1024)
+#define FRAME_STAGE_INIT_BYTES (2 * 1024 * 1024)
+#define ASYNC_UPLOAD_MAX_BYTES (8 * 1024 * 1024)
 #define STAGING_BASE_BYTES   (2 * 1024 * 1024)
 #define STAGING_SHRINK_THRESH (4 * 1024 * 1024)
 
@@ -184,6 +191,9 @@ typedef struct {
     RhiWrap wrap_s, wrap_t;
     VkImage image;
     VkDeviceMemory mem;
+    int mem_block;          /* >= 0 if sub-allocated from s_mem_blocks[], -1 if dedicated */
+    VkDeviceSize mem_off;
+    VkDeviceSize mem_size;
     VkImageView view;
     VkImageLayout layout;
 } VkTexObj;
@@ -253,19 +263,42 @@ enum {
     RETIRE_FBO,
     RETIRE_RP,
     RETIRE_SHADER,
-    RETIRE_PIPE
+    RETIRE_PIPE,
+    RETIRE_SUBALLOC
 };
 
 typedef struct {
     int kind;
     uint64_t handle;
+    int block_idx;
+    VkDeviceSize off;
+    VkDeviceSize sz;
 } RetiredItem;
+
+typedef struct {
+    VkDeviceSize off;
+    VkDeviceSize sz;
+} MemFreeRange;
+
+typedef struct {
+    bool used;
+    uint32_t mem_type;
+    VkDeviceMemory mem;
+    VkDeviceSize size;
+    MemFreeRange free_ranges[MAX_FREE_RANGES];
+    int free_count;
+} VkMemBlock;
+
+static VkMemBlock s_mem_blocks[MAX_MEM_BLOCKS];
 
 typedef struct {
     VkCommandBuffer cmd;
     VkFence fence;
     VkSemaphore img_avail;
     VkDescriptorPool desc_pool;
+    VkDescriptorPool extra_pools[MAX_EXTRA_DESC_POOLS];
+    int extra_pool_count;
+    int active_pool_idx;    /* -1 = primary desc_pool, 0..extra_pool_count-1 = extra_pools[] */
 
     VkBuffer vert_buf;
     VkDeviceMemory vert_mem;
@@ -278,6 +311,12 @@ typedef struct {
     uint8_t *ubo_map;
     size_t ubo_cap;
     size_t ubo_off;
+
+    VkBuffer stage_buf;
+    VkDeviceMemory stage_mem;
+    uint8_t *stage_map;
+    size_t stage_cap;
+    size_t stage_off;
 
     RetiredItem retired[MAX_RETIRED_PER_FRAME];
     int retired_count;
@@ -471,9 +510,161 @@ static bool create_buffer(size_t size, VkBufferUsageFlags usage, VkMemoryPropert
     return true;
 }
 
-static bool create_image_and_view(int w, int h, int d, bool is_3d, VkFormat fmt,
-                                  VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                                  VkImage *out_img, VkDeviceMemory *out_mem, VkImageView *out_view) {
+static VkDeviceSize align_up_dev(VkDeviceSize v, VkDeviceSize a) {
+    if (a <= 1) return v;
+    return (v + a - 1) & ~(a - 1);
+}
+
+static bool alloc_image_suballoc(VkMemoryRequirements req,
+                                 int *out_block, VkDeviceMemory *out_mem,
+                                 VkDeviceSize *out_bind_off,
+                                 VkDeviceSize *out_alloc_off, VkDeviceSize *out_alloc_size) {
+    uint32_t mt = find_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == UINT32_MAX) {
+        printf("[RHI:VK:ERR] find_mem_type failed for image (bits=0x%x)\n", req.memoryTypeBits);
+        return false;
+    }
+
+    /* Large images (> 8 MB) get a dedicated allocation */
+    if (req.size > (MEM_BLOCK_SIZE / 2)) {
+        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mt;
+        if (pfn_vkAllocateMemory(s_dev, &mai, NULL, out_mem) != VK_SUCCESS) {
+            printf("[RHI:VK:ERR] dedicated vkAllocateMemory failed (size=%llu)\n", (unsigned long long)req.size);
+            return false;
+        }
+        *out_block = -1;
+        *out_bind_off = 0;
+        *out_alloc_off = 0;
+        *out_alloc_size = req.size;
+        return true;
+    }
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (int b = 0; b < MAX_MEM_BLOCKS; b++) {
+            VkMemBlock *mb = &s_mem_blocks[b];
+            if (!mb->used || mb->mem_type != mt) continue;
+            for (int r = 0; r < mb->free_count; r++) {
+                VkDeviceSize roff = mb->free_ranges[r].off;
+                VkDeviceSize rsz  = mb->free_ranges[r].sz;
+                VkDeviceSize bind_off = align_up_dev(roff, req.alignment);
+                VkDeviceSize pad = bind_off - roff;
+                if (pad + req.size > rsz) continue;
+
+                VkDeviceSize alloc_off = roff;
+                VkDeviceSize alloc_sz  = pad + req.size;
+                bool absorb_pad = (pad > 0 && (pad < 65536u || mb->free_count >= MAX_FREE_RANGES - 1));
+                if (pad == 0 || absorb_pad) {
+                    /* Consume from start of range */
+                    if (rsz == alloc_sz) {
+                        for (int k = r; k < mb->free_count - 1; k++) mb->free_ranges[k] = mb->free_ranges[k + 1];
+                        mb->free_count--;
+                    } else {
+                        mb->free_ranges[r].off += alloc_sz;
+                        mb->free_ranges[r].sz  -= alloc_sz;
+                    }
+                } else {
+                    /* Split range: keep [roff, bind_off) and optional [bind_off+req.size, roff+rsz) */
+                    alloc_off = bind_off;
+                    alloc_sz  = req.size;
+                    VkDeviceSize tail_off = bind_off + req.size;
+                    VkDeviceSize tail_sz  = (roff + rsz) - tail_off;
+                    mb->free_ranges[r].sz = pad;
+                    if (tail_sz > 0) {
+                        for (int k = mb->free_count; k > r + 1; k--) mb->free_ranges[k] = mb->free_ranges[k - 1];
+                        mb->free_ranges[r + 1].off = tail_off;
+                        mb->free_ranges[r + 1].sz  = tail_sz;
+                        mb->free_count++;
+                    }
+                }
+                *out_block = b;
+                *out_mem = mb->mem;
+                *out_bind_off = bind_off;
+                *out_alloc_off = alloc_off;
+                *out_alloc_size = alloc_sz;
+                return true;
+            }
+        }
+        if (pass == 0) {
+            int nb = -1;
+            for (int b = 0; b < MAX_MEM_BLOCKS; b++) {
+                if (!s_mem_blocks[b].used) { nb = b; break; }
+            }
+            if (nb < 0) {
+                printf("[RHI:VK:ERR] out of VkMemBlock slots (%d)\n", MAX_MEM_BLOCKS);
+                return false;
+            }
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            mai.allocationSize = MEM_BLOCK_SIZE;
+            mai.memoryTypeIndex = mt;
+            VkResult ar = pfn_vkAllocateMemory(s_dev, &mai, NULL, &mem);
+            if (ar != VK_SUCCESS) {
+                printf("[RHI:VK:ERR] vkAllocateMemory block failed (%d, size=%u)\n", (int)ar, (unsigned)MEM_BLOCK_SIZE);
+                return false;
+            }
+            s_mem_blocks[nb].used = true;
+            s_mem_blocks[nb].mem_type = mt;
+            s_mem_blocks[nb].mem = mem;
+            s_mem_blocks[nb].size = MEM_BLOCK_SIZE;
+            s_mem_blocks[nb].free_ranges[0].off = 0;
+            s_mem_blocks[nb].free_ranges[0].sz  = MEM_BLOCK_SIZE;
+            s_mem_blocks[nb].free_count = 1;
+        }
+    }
+    return false;
+}
+
+static void free_image_suballoc(int block_idx, VkDeviceSize alloc_off, VkDeviceSize alloc_size) {
+    if (block_idx < 0 || block_idx >= MAX_MEM_BLOCKS || alloc_size == 0) return;
+    VkMemBlock *mb = &s_mem_blocks[block_idx];
+    if (!mb->used) return;
+    int pos = 0;
+    while (pos < mb->free_count && mb->free_ranges[pos].off < alloc_off) pos++;
+    if (pos > 0 && mb->free_ranges[pos - 1].off + mb->free_ranges[pos - 1].sz == alloc_off) {
+        mb->free_ranges[pos - 1].sz += alloc_size;
+        if (pos < mb->free_count &&
+            mb->free_ranges[pos - 1].off + mb->free_ranges[pos - 1].sz == mb->free_ranges[pos].off) {
+            mb->free_ranges[pos - 1].sz += mb->free_ranges[pos].sz;
+            for (int k = pos; k < mb->free_count - 1; k++) mb->free_ranges[k] = mb->free_ranges[k + 1];
+            mb->free_count--;
+        }
+        return;
+    }
+    if (pos < mb->free_count && alloc_off + alloc_size == mb->free_ranges[pos].off) {
+        mb->free_ranges[pos].off = alloc_off;
+        mb->free_ranges[pos].sz += alloc_size;
+        return;
+    }
+    if (mb->free_count >= MAX_FREE_RANGES) return;
+    for (int k = mb->free_count; k > pos; k--) mb->free_ranges[k] = mb->free_ranges[k - 1];
+    mb->free_ranges[pos].off = alloc_off;
+    mb->free_ranges[pos].sz  = alloc_size;
+    mb->free_count++;
+}
+
+static void retire_suballoc(int block_idx, VkDeviceSize off, VkDeviceSize sz) {
+    if (block_idx < 0 || sz == 0) return;
+    FrameCtx *f = &s_frames[s_cur_frame];
+    if (f->retired_count < MAX_RETIRED_PER_FRAME) {
+        f->retired[f->retired_count].kind = RETIRE_SUBALLOC;
+        f->retired[f->retired_count].handle = 0;
+        f->retired[f->retired_count].block_idx = block_idx;
+        f->retired[f->retired_count].off = off;
+        f->retired[f->retired_count].sz = sz;
+        f->retired_count++;
+    } else {
+        pfn_vkDeviceWaitIdle(s_dev);
+        free_image_suballoc(block_idx, off, sz);
+    }
+}
+
+static bool create_image_and_view_ex(int w, int h, int d, bool is_3d, VkFormat fmt,
+                                     VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                                     bool use_suballoc,
+                                     VkImage *out_img, VkDeviceMemory *out_mem, VkImageView *out_view,
+                                     int *out_block, VkDeviceSize *out_alloc_off, VkDeviceSize *out_alloc_size) {
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     ici.format = fmt;
@@ -487,25 +678,41 @@ static bool create_image_and_view(int w, int h, int d, bool is_3d, VkFormat fmt,
     ici.usage = usage;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (pfn_vkCreateImage(s_dev, &ici, NULL, out_img) != VK_SUCCESS) return false;
+    VkResult icr = pfn_vkCreateImage(s_dev, &ici, NULL, out_img);
+    if (icr != VK_SUCCESS) {
+        printf("[RHI:VK:ERR] vkCreateImage failed (%d, %dx%dx%d)\n", (int)icr, w, h, d);
+        return false;
+    }
 
     VkMemoryRequirements req;
     pfn_vkGetImageMemoryRequirements(s_dev, *out_img, &req);
-    uint32_t mt = find_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mt == UINT32_MAX) {
-        pfn_vkDestroyImage(s_dev, *out_img, NULL);
-        *out_img = VK_NULL_HANDLE;
-        return false;
+
+    int blk = -1;
+    VkDeviceSize bind_off = 0, alloc_off = 0, alloc_sz = req.size;
+    if (use_suballoc) {
+        if (!alloc_image_suballoc(req, &blk, out_mem, &bind_off, &alloc_off, &alloc_sz)) {
+            pfn_vkDestroyImage(s_dev, *out_img, NULL);
+            *out_img = VK_NULL_HANDLE;
+            return false;
+        }
+    } else {
+        uint32_t mt = find_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) {
+            pfn_vkDestroyImage(s_dev, *out_img, NULL);
+            *out_img = VK_NULL_HANDLE;
+            return false;
+        }
+        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mt;
+        if (pfn_vkAllocateMemory(s_dev, &mai, NULL, out_mem) != VK_SUCCESS) {
+            printf("[RHI:VK:ERR] vkAllocateMemory failed (%dx%dx%d)\n", w, h, d);
+            pfn_vkDestroyImage(s_dev, *out_img, NULL);
+            *out_img = VK_NULL_HANDLE;
+            return false;
+        }
     }
-    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mt;
-    if (pfn_vkAllocateMemory(s_dev, &mai, NULL, out_mem) != VK_SUCCESS) {
-        pfn_vkDestroyImage(s_dev, *out_img, NULL);
-        *out_img = VK_NULL_HANDLE;
-        return false;
-    }
-    pfn_vkBindImageMemory(s_dev, *out_img, *out_mem, 0);
+    pfn_vkBindImageMemory(s_dev, *out_img, *out_mem, bind_off);
 
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     vci.image = *out_img;
@@ -517,13 +724,24 @@ static bool create_image_and_view(int w, int h, int d, bool is_3d, VkFormat fmt,
     vci.subresourceRange.baseArrayLayer = 0;
     vci.subresourceRange.layerCount = 1;
     if (pfn_vkCreateImageView(s_dev, &vci, NULL, out_view) != VK_SUCCESS) {
-        pfn_vkFreeMemory(s_dev, *out_mem, NULL);
+        if (blk >= 0) free_image_suballoc(blk, alloc_off, alloc_sz);
+        else pfn_vkFreeMemory(s_dev, *out_mem, NULL);
         pfn_vkDestroyImage(s_dev, *out_img, NULL);
         *out_mem = VK_NULL_HANDLE;
         *out_img = VK_NULL_HANDLE;
         return false;
     }
+    if (out_block) *out_block = blk;
+    if (out_alloc_off) *out_alloc_off = alloc_off;
+    if (out_alloc_size) *out_alloc_size = alloc_sz;
     return true;
+}
+
+static bool create_image_and_view(int w, int h, int d, bool is_3d, VkFormat fmt,
+                                  VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                                  VkImage *out_img, VkDeviceMemory *out_mem, VkImageView *out_view) {
+    return create_image_and_view_ex(w, h, d, is_3d, fmt, usage, aspect, false,
+                                    out_img, out_mem, out_view, NULL, NULL, NULL);
 }
 
 static void retire_handle(int kind, uint64_t handle) {
@@ -532,6 +750,9 @@ static void retire_handle(int kind, uint64_t handle) {
     if (f->retired_count < MAX_RETIRED_PER_FRAME) {
         f->retired[f->retired_count].kind = kind;
         f->retired[f->retired_count].handle = handle;
+        f->retired[f->retired_count].block_idx = -1;
+        f->retired[f->retired_count].off = 0;
+        f->retired[f->retired_count].sz = 0;
         f->retired_count++;
     } else {
         /* Rare overflow: wait idle and flush immediately */
@@ -553,14 +774,15 @@ static void drain_retired(FrameCtx *f) {
     for (int i = 0; i < f->retired_count; i++) {
         uint64_t h = f->retired[i].handle;
         switch (f->retired[i].kind) {
-            case RETIRE_IMAGE:  pfn_vkDestroyImage(s_dev, (VkImage)h, NULL); break;
-            case RETIRE_VIEW:   pfn_vkDestroyImageView(s_dev, (VkImageView)h, NULL); break;
-            case RETIRE_MEM:    pfn_vkFreeMemory(s_dev, (VkDeviceMemory)h, NULL); break;
-            case RETIRE_BUFFER: pfn_vkDestroyBuffer(s_dev, (VkBuffer)h, NULL); break;
-            case RETIRE_FBO:    pfn_vkDestroyFramebuffer(s_dev, (VkFramebuffer)h, NULL); break;
-            case RETIRE_RP:     pfn_vkDestroyRenderPass(s_dev, (VkRenderPass)h, NULL); break;
-            case RETIRE_SHADER: pfn_vkDestroyShaderModule(s_dev, (VkShaderModule)h, NULL); break;
-            case RETIRE_PIPE:   pfn_vkDestroyPipeline(s_dev, (VkPipeline)h, NULL); break;
+            case RETIRE_IMAGE:    pfn_vkDestroyImage(s_dev, (VkImage)h, NULL); break;
+            case RETIRE_VIEW:     pfn_vkDestroyImageView(s_dev, (VkImageView)h, NULL); break;
+            case RETIRE_MEM:      pfn_vkFreeMemory(s_dev, (VkDeviceMemory)h, NULL); break;
+            case RETIRE_BUFFER:   pfn_vkDestroyBuffer(s_dev, (VkBuffer)h, NULL); break;
+            case RETIRE_FBO:      pfn_vkDestroyFramebuffer(s_dev, (VkFramebuffer)h, NULL); break;
+            case RETIRE_RP:       pfn_vkDestroyRenderPass(s_dev, (VkRenderPass)h, NULL); break;
+            case RETIRE_SHADER:   pfn_vkDestroyShaderModule(s_dev, (VkShaderModule)h, NULL); break;
+            case RETIRE_PIPE:     pfn_vkDestroyPipeline(s_dev, (VkPipeline)h, NULL); break;
+            case RETIRE_SUBALLOC: free_image_suballoc(f->retired[i].block_idx, f->retired[i].off, f->retired[i].sz); break;
         }
     }
     f->retired_count = 0;
@@ -587,12 +809,31 @@ static void transition_image(VkCommandBuffer cmd, VkImage img, VkImageAspectFlag
     pfn_vkCmdPipelineBarrier(cmd, src_st, dst_st, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+static VkCommandBuffer s_imm_cmd = VK_NULL_HANDLE;
+static VkFence s_imm_fence = VK_NULL_HANDLE;
+static bool s_imm_in_use = false;
+
+static void begin_frame_cmd_if_needed(void);
+static void end_rp(void);
+static void flush_batch(void);
+static bool grow_ring_buffer(VkBuffer *buf, VkDeviceMemory *mem, uint8_t **map, size_t *cap,
+                             size_t needed, VkBufferUsageFlags usage);
+
 static VkCommandBuffer begin_immediate(void) {
+    VkCommandBuffer cmd = s_imm_cmd;
+    if (cmd != VK_NULL_HANDLE && s_imm_fence != VK_NULL_HANDLE) {
+        s_imm_in_use = true;
+        pfn_vkResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        pfn_vkBeginCommandBuffer(cmd, &bi);
+        return cmd;
+    }
+    s_imm_in_use = false;
     VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
     ai.commandPool = s_cmd_pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
     pfn_vkAllocateCommandBuffers(s_dev, &ai, &cmd);
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -602,6 +843,15 @@ static VkCommandBuffer begin_immediate(void) {
 
 static void submit_immediate(VkCommandBuffer cmd) {
     pfn_vkEndCommandBuffer(cmd);
+    if (s_imm_in_use && cmd == s_imm_cmd && s_imm_fence != VK_NULL_HANDLE) {
+        pfn_vkResetFences(s_dev, 1, &s_imm_fence);
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        pfn_vkQueueSubmit(s_gfx_q, 1, &si, s_imm_fence);
+        pfn_vkWaitForFences(s_dev, 1, &s_imm_fence, VK_TRUE, UINT64_MAX);
+        return;
+    }
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VkFence fence = VK_NULL_HANDLE;
     pfn_vkCreateFence(s_dev, &fci, NULL, &fence);
@@ -611,15 +861,16 @@ static void submit_immediate(VkCommandBuffer cmd) {
     pfn_vkQueueSubmit(s_gfx_q, 1, &si, fence);
     pfn_vkWaitForFences(s_dev, 1, &fence, VK_TRUE, UINT64_MAX);
     pfn_vkDestroyFence(s_dev, fence, NULL);
-    /* Reset via command buffer? Pool created with RESET_COMMAND_BUFFER_BIT */
     pfn_vkResetCommandBuffer(cmd, 0);
-    /* Freeing single cmdbuf requires vkFreeCommandBuffers; keep it simple by loading it or skip: */
-    (void)cmd;
 }
 
 static PFN_vkFreeCommandBuffers pfn_vkFreeCommandBuffers_dyn = NULL;
 static void submit_immediate_and_free(VkCommandBuffer cmd) {
     submit_immediate(cmd);
+    if (s_imm_in_use && cmd == s_imm_cmd) {
+        s_imm_in_use = false;
+        return;
+    }
     if (pfn_vkFreeCommandBuffers_dyn) {
         pfn_vkFreeCommandBuffers_dyn(s_dev, s_cmd_pool, 1, &cmd);
     }
@@ -893,6 +1144,64 @@ static void upload_tex_region(VkTexObj *t, int x, int y, int w, int h, int d,
                               RhiTexFormat fmt, const void *pixels, int row_pitch) {
     if (!pixels || w <= 0 || h <= 0 || d <= 0) return;
     size_t bytes = (size_t)w * (size_t)h * (size_t)d * 4;
+
+    /* Async per-frame staging ring upload: zero vkQueueSubmit / zero vkWaitForFences */
+    if (s_frame_depth > 0 && !t->is_3d && bytes <= ASYNC_UPLOAD_MAX_BYTES) {
+        FrameCtx *f = &s_frames[s_cur_frame];
+        flush_batch();
+        if (s_rp_active) end_rp();
+        begin_frame_cmd_if_needed();
+
+        size_t off = (f->stage_off + 15u) & ~(size_t)15u;
+        if (off + bytes > f->stage_cap) {
+            size_t need = (bytes > f->stage_cap) ? bytes : f->stage_cap * 2;
+            if (!grow_ring_buffer(&f->stage_buf, &f->stage_mem, &f->stage_map, &f->stage_cap,
+                                  need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+                goto sync_fallback;
+            }
+            off = 0;
+        }
+
+        pack_to_rgba_staging(f->stage_map + off, w, h, fmt, pixels, row_pitch);
+
+        VkPipelineStageFlags src_st = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        VkAccessFlags src_ac = 0;
+        if (t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            src_st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            src_ac = VK_ACCESS_SHADER_READ_BIT;
+        } else if (t->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            src_st = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            src_ac = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        } else if (t->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            src_st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            src_ac = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        }
+        transition_image(f->cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         t->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         src_st, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         src_ac, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+
+        VkBufferImageCopy reg = {0};
+        reg.bufferOffset = (VkDeviceSize)off;
+        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        reg.imageSubresource.layerCount = 1;
+        reg.imageOffset.x = x;
+        reg.imageOffset.y = y;
+        reg.imageExtent.width = (uint32_t)w;
+        reg.imageExtent.height = (uint32_t)h;
+        reg.imageExtent.depth = (uint32_t)d;
+        pfn_vkCmdCopyBufferToImage(f->cmd, f->stage_buf, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+        transition_image(f->cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, 0);
+        f->stage_off = off + bytes;
+        t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return;
+    }
+
+sync_fallback:
     if (!ensure_staging(bytes)) return;
 
     if (t->is_3d) {
@@ -936,14 +1245,19 @@ static RhiTex vk_tex_create_2d(int w, int h, RhiTexFormat fmt, const void *pixel
     for (int i = 0; i < MAX_TEX_SLOTS; i++) {
         if (!s_tex[i].used) { slot = i; break; }
     }
-    if (slot < 0) return 0;
+    if (slot < 0) {
+        printf("[RHI:VK:ERR] out of texture slots (%d)\n", MAX_TEX_SLOTS);
+        return 0;
+    }
 
     VkTexObj *t = &s_tex[slot];
     memset(t, 0, sizeof(*t));
+    t->mem_block = -1;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (!create_image_and_view(w, h, 1, false, VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_ASPECT_COLOR_BIT,
-                               &t->image, &t->mem, &t->view)) {
+    if (!create_image_and_view_ex(w, h, 1, false, VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  true, &t->image, &t->mem, &t->view,
+                                  &t->mem_block, &t->mem_off, &t->mem_size)) {
         return 0;
     }
     t->used = true;
@@ -955,6 +1269,16 @@ static RhiTex vk_tex_create_2d(int w, int h, RhiTexFormat fmt, const void *pixel
 
     if (pixels) {
         upload_tex_region(t, 0, 0, w, h, 1, fmt, pixels, row_pitch);
+    } else if (s_frame_depth > 0) {
+        FrameCtx *f = &s_frames[s_cur_frame];
+        flush_batch();
+        if (s_rp_active) end_rp();
+        begin_frame_cmd_if_needed();
+        transition_image(f->cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, VK_ACCESS_SHADER_READ_BIT, 0);
+        t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     } else {
         VkCommandBuffer cmd = begin_immediate();
         transition_image(cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -976,13 +1300,18 @@ static RhiTex vk_tex_create_3d(int w, int h, int d, RhiTexFormat fmt, const void
     for (int i = 0; i < MAX_TEX_SLOTS; i++) {
         if (!s_tex[i].used) { slot = i; break; }
     }
-    if (slot < 0) return 0;
+    if (slot < 0) {
+        printf("[RHI:VK:ERR] out of 3D texture slots (%d)\n", MAX_TEX_SLOTS);
+        return 0;
+    }
 
     VkTexObj *t = &s_tex[slot];
     memset(t, 0, sizeof(*t));
+    t->mem_block = -1;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!create_image_and_view(w, h, d, true, VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_ASPECT_COLOR_BIT,
-                               &t->image, &t->mem, &t->view)) {
+    if (!create_image_and_view_ex(w, h, d, true, VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  true, &t->image, &t->mem, &t->view,
+                                  &t->mem_block, &t->mem_off, &t->mem_size)) {
         return 0;
     }
     t->used = true;
@@ -1040,7 +1369,11 @@ static void vk_tex_destroy(RhiTex tex) {
     }
     retire_handle(RETIRE_VIEW, (uint64_t)t->view);
     retire_handle(RETIRE_IMAGE, (uint64_t)t->image);
-    retire_handle(RETIRE_MEM, (uint64_t)t->mem);
+    if (t->mem_block >= 0) {
+        retire_suballoc(t->mem_block, t->mem_off, t->mem_size);
+    } else {
+        retire_handle(RETIRE_MEM, (uint64_t)t->mem);
+    }
     memset(t, 0, sizeof(*t));
 }
 
@@ -1306,8 +1639,13 @@ static void flush_out_of_frame_cmd(void) {
     pfn_vkWaitForFences(s_dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
     drain_retired(f);
     pfn_vkResetDescriptorPool(s_dev, f->desc_pool, 0);
+    for (int ep = 0; ep < f->extra_pool_count; ep++) {
+        if (f->extra_pools[ep]) pfn_vkResetDescriptorPool(s_dev, f->extra_pools[ep], 0);
+    }
+    f->active_pool_idx = -1;
     f->vert_off = 0;
     f->ubo_off = 0;
+    f->stage_off = 0;
 }
 
 static void vk_fbo_bind(RhiFbo fbo) {
@@ -1583,7 +1921,10 @@ static VkPipeline get_or_create_pipeline(const VkPipeKey *key) {
     for (int i = 0; i < MAX_PIPELINE_SLOTS; i++) {
         if (!s_pipes[i].used) { slot = i; break; }
     }
-    if (slot < 0) return VK_NULL_HANDLE;
+    if (slot < 0) {
+        printf("[RHI:VK:ERR] out of pipeline slots (%d)\n", MAX_PIPELINE_SLOTS);
+        return VK_NULL_HANDLE;
+    }
 
     VkProgObj *p = &s_progs[key->prog - 1];
     VkPipelineShaderStageCreateInfo stages[2];
@@ -1694,7 +2035,9 @@ static VkPipeline get_or_create_pipeline(const VkPipeKey *key) {
     pci.renderPass = (VkRenderPass)key->rp_compat;
 
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (pfn_vkCreateGraphicsPipelines(s_dev, s_pipe_cache, 1, &pci, NULL, &pipe) != VK_SUCCESS) {
+    VkResult pr = pfn_vkCreateGraphicsPipelines(s_dev, s_pipe_cache, 1, &pci, NULL, &pipe);
+    if (pr != VK_SUCCESS) {
+        printf("[RHI:VK:ERR] vkCreateGraphicsPipelines failed (%d)\n", (int)pr);
         return VK_NULL_HANDLE;
     }
     s_pipes[slot].used = true;
@@ -1875,6 +2218,24 @@ static bool grow_ring_buffer(VkBuffer *buf, VkDeviceMemory *mem, uint8_t **map, 
     return true;
 }
 
+static VkDescriptorPool create_frame_desc_pool(void) {
+    VkDescriptorPoolSize psizes[2] = {
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DESC_POOL_SETS * 2u },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DESC_POOL_SETS * 4u }
+    };
+    VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpci.maxSets = DESC_POOL_SETS;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = psizes;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkResult r = pfn_vkCreateDescriptorPool(s_dev, &dpci, NULL, &pool);
+    if (r != VK_SUCCESS) {
+        printf("[RHI:VK:ERR] vkCreateDescriptorPool failed (%d)\n", (int)r);
+        return VK_NULL_HANDLE;
+    }
+    return pool;
+}
+
 static VkDescriptorSet alloc_and_write_dset(FrameCtx *f, VkProgObj *p, uint32_t mgen) {
     size_t min_align = (size_t)(s_phys_props.limits.minUniformBufferOffsetAlignment ?
                                 s_phys_props.limits.minUniformBufferOffsetAlignment : 256);
@@ -1911,14 +2272,36 @@ static VkDescriptorSet alloc_and_write_dset(FrameCtx *f, VkProgObj *p, uint32_t 
     f->ubo_off = fs_off + fs_sz;
     p->ubo_dirty = false;
 
+    VkDescriptorSet dset = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    dsai.descriptorPool = f->desc_pool;
     dsai.descriptorSetCount = 1;
     dsai.pSetLayouts = &s_dsl;
-    VkDescriptorSet dset = VK_NULL_HANDLE;
-    if (pfn_vkAllocateDescriptorSets(s_dev, &dsai, &dset) != VK_SUCCESS) {
+    for (int attempt = 0; attempt <= MAX_EXTRA_DESC_POOLS; attempt++) {
+        VkDescriptorPool cur_pool = (f->active_pool_idx < 0)
+                                    ? f->desc_pool
+                                    : f->extra_pools[f->active_pool_idx];
+        dsai.descriptorPool = cur_pool;
+        VkResult dr = pfn_vkAllocateDescriptorSets(s_dev, &dsai, &dset);
+        if (dr == VK_SUCCESS) break;
+        if (dr == VK_ERROR_OUT_OF_POOL_MEMORY || dr == VK_ERROR_FRAGMENTED_POOL) {
+            int next_idx = f->active_pool_idx + 1;
+            if (next_idx >= MAX_EXTRA_DESC_POOLS) {
+                printf("[RHI:VK:ERR] exhausted all descriptor pools (%d extra)\n", MAX_EXTRA_DESC_POOLS);
+                return VK_NULL_HANDLE;
+            }
+            if (next_idx >= f->extra_pool_count) {
+                VkDescriptorPool np = create_frame_desc_pool();
+                if (!np) return VK_NULL_HANDLE;
+                f->extra_pools[next_idx] = np;
+                f->extra_pool_count = next_idx + 1;
+            }
+            f->active_pool_idx = next_idx;
+            continue;
+        }
+        printf("[RHI:VK:ERR] vkAllocateDescriptorSets failed (%d)\n", (int)dr);
         return VK_NULL_HANDLE;
     }
+    if (dset == VK_NULL_HANDLE) return VK_NULL_HANDLE;
 
     VkDescriptorBufferInfo bi_vs = { f->ubo_buf, (VkDeviceSize)vs_off, (VkDeviceSize)vs_sz };
     VkDescriptorBufferInfo bi_fs = { f->ubo_buf, (VkDeviceSize)fs_off, (VkDeviceSize)fs_sz };
@@ -2067,8 +2450,13 @@ static void vk_begin_frame(void) {
     pfn_vkWaitForFences(s_dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
     drain_retired(f);
     pfn_vkResetDescriptorPool(s_dev, f->desc_pool, 0);
+    for (int ep = 0; ep < f->extra_pool_count; ep++) {
+        if (f->extra_pools[ep]) pfn_vkResetDescriptorPool(s_dev, f->extra_pools[ep], 0);
+    }
+    f->active_pool_idx = -1;
     f->vert_off = 0;
     f->ubo_off = 0;
+    f->stage_off = 0;
     s_cmd_recording = false;
     s_rp_active = false;
     s_batch_active = false;
@@ -2165,7 +2553,10 @@ static void vk_end_frame(bool present) {
     uint32_t img_idx = 0;
     VkResult ar = pfn_vkAcquireNextImageKHR(s_dev, s_swapchain, UINT64_MAX,
                                             f->img_avail, VK_NULL_HANDLE, &img_idx);
-    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
+        if (ar != VK_ERROR_OUT_OF_DATE_KHR) {
+            printf("[RHI:VK:ERR] vkAcquireNextImageKHR=%d\n", (int)ar);
+        }
         s_need_swapchain_recreate = true;
         pfn_vkEndCommandBuffer(f->cmd);
         s_cmd_recording = false;
@@ -2192,7 +2583,12 @@ static void vk_end_frame(bool present) {
     si.pCommandBuffers = &f->cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &s_render_done[img_idx];
-    pfn_vkQueueSubmit(s_gfx_q, 1, &si, f->fence);
+    VkResult sr = pfn_vkQueueSubmit(s_gfx_q, 1, &si, f->fence);
+    if (sr != VK_SUCCESS) {
+        printf("[RHI:VK:ERR] vkQueueSubmit=%d\n", (int)sr);
+        s_need_swapchain_recreate = true;
+        return;
+    }
 
     VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
     pi.waitSemaphoreCount = 1;
@@ -2201,7 +2597,10 @@ static void vk_end_frame(bool present) {
     pi.pSwapchains = &s_swapchain;
     pi.pImageIndices = &img_idx;
     VkResult pr = pfn_vkQueuePresentKHR(s_pres_q, &pi);
-    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+    if (pr != VK_SUCCESS) {
+        if (pr != VK_ERROR_OUT_OF_DATE_KHR && pr != VK_SUBOPTIMAL_KHR) {
+            printf("[RHI:VK:ERR] vkQueuePresentKHR=%d\n", (int)pr);
+        }
         s_need_swapchain_recreate = true;
     }
     s_cur_frame = (s_cur_frame + 1) % MAX_FRAMES_IN_FLIGHT;
@@ -2774,15 +3173,10 @@ static bool vk_init(SDL_Window *window, bool vsync, bool vk_validation) {
         VkSemaphoreCreateInfo smi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         pfn_vkCreateSemaphore(s_dev, &smi, NULL, &f->img_avail);
 
-        VkDescriptorPoolSize psizes[2] = {
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096 },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 }
-        };
-        VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        dpci.maxSets = 2048;
-        dpci.poolSizeCount = 2;
-        dpci.pPoolSizes = psizes;
-        pfn_vkCreateDescriptorPool(s_dev, &dpci, NULL, &f->desc_pool);
+        f->desc_pool = create_frame_desc_pool();
+        if (!f->desc_pool) goto fail;
+        f->active_pool_idx = -1;
+        f->extra_pool_count = 0;
 
         if (!create_buffer(VERT_RING_INIT_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -2795,6 +3189,22 @@ static bool vk_init(SDL_Window *window, bool vsync, bool vk_validation) {
                            &f->ubo_buf, &f->ubo_mem)) goto fail;
         pfn_vkMapMemory(s_dev, f->ubo_mem, 0, UBO_RING_INIT_BYTES, 0, (void **)&f->ubo_map);
         f->ubo_cap = UBO_RING_INIT_BYTES;
+
+        if (!create_buffer(FRAME_STAGE_INIT_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                           &f->stage_buf, &f->stage_mem)) goto fail;
+        pfn_vkMapMemory(s_dev, f->stage_mem, 0, FRAME_STAGE_INIT_BYTES, 0, (void **)&f->stage_map);
+        f->stage_cap = FRAME_STAGE_INIT_BYTES;
+    }
+
+    {
+        VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cbai.commandPool = s_cmd_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        pfn_vkAllocateCommandBuffers(s_dev, &cbai, &s_imm_cmd);
+        VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        pfn_vkCreateFence(s_dev, &fci, NULL, &s_imm_fence);
     }
 
     ensure_staging(STAGING_BASE_BYTES);
@@ -2824,11 +3234,12 @@ static bool vk_init(SDL_Window *window, bool vsync, bool vk_validation) {
     if (!create_swapchain_and_targets(dw, dh)) goto fail;
 
     s_inited = true;
-    printf("[RHI:VK] Initialized on %s (API %u.%u, max_tex=%d, blit_present=%d, depth_fmt=%d, npot=1, fse_disallowed=%d)\n",
+    printf("[RHI:VK] Initialized on %s (API %u.%u, max_tex=%d, blit_present=%d, depth_fmt=%d, npot=1, fse_disallowed=%d, max_allocs=%u)\n",
            s_phys_props.deviceName,
            VK_VERSION_MAJOR(s_phys_props.apiVersion),
            VK_VERSION_MINOR(s_phys_props.apiVersion),
-           s_max_tex_size, s_sw_can_blit ? 1 : 0, (int)s_depth_fmt, s_has_fse ? 1 : 0);
+           s_max_tex_size, s_sw_can_blit ? 1 : 0, (int)s_depth_fmt, s_has_fse ? 1 : 0,
+           s_phys_props.limits.maxMemoryAllocationCount);
     return true;
 
 fail:
@@ -2857,10 +3268,18 @@ static void vk_shutdown(void) {
         if (s_frames[i].ubo_map) pfn_vkUnmapMemory(s_dev, s_frames[i].ubo_mem);
         if (s_frames[i].ubo_buf) pfn_vkDestroyBuffer(s_dev, s_frames[i].ubo_buf, NULL);
         if (s_frames[i].ubo_mem) pfn_vkFreeMemory(s_dev, s_frames[i].ubo_mem, NULL);
+        if (s_frames[i].stage_map) pfn_vkUnmapMemory(s_dev, s_frames[i].stage_mem);
+        if (s_frames[i].stage_buf) pfn_vkDestroyBuffer(s_dev, s_frames[i].stage_buf, NULL);
+        if (s_frames[i].stage_mem) pfn_vkFreeMemory(s_dev, s_frames[i].stage_mem, NULL);
         if (s_frames[i].desc_pool) pfn_vkDestroyDescriptorPool(s_dev, s_frames[i].desc_pool, NULL);
+        for (int ep = 0; ep < s_frames[i].extra_pool_count; ep++) {
+            if (s_frames[i].extra_pools[ep]) pfn_vkDestroyDescriptorPool(s_dev, s_frames[i].extra_pools[ep], NULL);
+        }
         if (s_frames[i].img_avail) pfn_vkDestroySemaphore(s_dev, s_frames[i].img_avail, NULL);
         if (s_frames[i].fence) pfn_vkDestroyFence(s_dev, s_frames[i].fence, NULL);
     }
+    if (s_imm_fence) { pfn_vkDestroyFence(s_dev, s_imm_fence, NULL); s_imm_fence = VK_NULL_HANDLE; }
+    s_imm_cmd = VK_NULL_HANDLE;
     for (int i = 0; i < MAX_PIPELINE_SLOTS; i++) {
         if (s_pipes[i].used) pfn_vkDestroyPipeline(s_dev, s_pipes[i].pipe, NULL);
     }
@@ -2889,7 +3308,13 @@ static void vk_shutdown(void) {
         if (s_tex[i].used) {
             pfn_vkDestroyImageView(s_dev, s_tex[i].view, NULL);
             pfn_vkDestroyImage(s_dev, s_tex[i].image, NULL);
-            pfn_vkFreeMemory(s_dev, s_tex[i].mem, NULL);
+            if (s_tex[i].mem_block < 0) pfn_vkFreeMemory(s_dev, s_tex[i].mem, NULL);
+        }
+    }
+    for (int b = 0; b < MAX_MEM_BLOCKS; b++) {
+        if (s_mem_blocks[b].used) {
+            pfn_vkFreeMemory(s_dev, s_mem_blocks[b].mem, NULL);
+            s_mem_blocks[b].used = false;
         }
     }
     for (int i = 0; i < MAX_SAMPLER_SLOTS; i++) {

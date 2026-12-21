@@ -456,7 +456,7 @@ static int lua_flush_key_events(lua_State *L)
 
 static int lua_key_unicode(lua_State *L)
 {
-	if (lua_isboolean(L, 1)) SDL_StartTextInput();
+	if (lua_toboolean(L, 1)) SDL_StartTextInput();
 	else SDL_StopTextInput();
 	return 0;
 }
@@ -2727,14 +2727,22 @@ static int sdl_get_modes_list(lua_State *L)
 }
 
 extern float gamma_correction;
+extern float desktop_gamma;
+extern bool desktop_gamma_set;
 static int sdl_set_gamma(lua_State *L)
 {
 	if (lua_isnumber(L, 1))
 	{
 		gamma_correction = lua_tonumber(L, 1);
 
-		// SDL_SetWindowBrightness is sufficient for a simple gamma adjustment.
-		SDL_SetWindowBrightness(window, gamma_correction);
+		/* Only adjust hardware gamma ramp when fullscreen shader gamma is unavailable */
+		if (!shaders_active && window) {
+			if (!desktop_gamma_set) {
+				desktop_gamma = SDL_GetWindowBrightness(window);
+				desktop_gamma_set = TRUE;
+			}
+			SDL_SetWindowBrightness(window, gamma_correction);
+		}
 	}
 	lua_pushnumber(L, gamma_correction);
 	return 1;
