@@ -32,6 +32,9 @@
 #include "SFMT.h"
 
 #include "rhi/rhi.h"
+#ifdef TE4_ENABLE_VULKAN
+#include "SDL_vulkan.h"
+#endif
 #include "types.h"
 #include "script.h"
 #include "physfs.h"
@@ -1197,6 +1200,10 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 	g_win_h = ah;
 	if (rhi_get_backend() == RHI_BACKEND_OPENGL) {
 		SDL_GL_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+#ifdef TE4_ENABLE_VULKAN
+	} else if (rhi_get_backend() == RHI_BACKEND_VULKAN) {
+		SDL_Vulkan_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+#endif
 	} else {
 		g_drawable_w = aw;
 		g_drawable_h = ah;
@@ -1689,6 +1696,10 @@ int main(int argc, char *argv[])
 					SDL_GetWindowSize(window, &g_win_w, &g_win_h);
 					if (rhi_get_backend() == RHI_BACKEND_OPENGL) {
 						SDL_GL_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+#ifdef TE4_ENABLE_VULKAN
+					} else if (rhi_get_backend() == RHI_BACKEND_VULKAN) {
+						SDL_Vulkan_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+#endif
 					} else {
 						g_drawable_w = g_win_w; g_drawable_h = g_win_h;
 					}

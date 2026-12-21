@@ -386,6 +386,7 @@ static int map_object_is_valid(lua_State *L)
 
 static bool _CheckGL_Error(const char* GLcall, const char* file, const int line)
 {
+	if (rhi_get_backend() != RHI_BACKEND_OPENGL) return TRUE;
 	GLenum errCode;
 	if((errCode = glGetError())!=GL_NO_ERROR)
 	{

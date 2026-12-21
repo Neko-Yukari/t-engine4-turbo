@@ -404,7 +404,8 @@ list(APPEND TE4_CORE_SOURCES
     src/rhi/rhi_batch.c
     src/rhi/rhi_dispatch.c
     src/rhi/rhi_gl.c
-    src/rhi/rhi_vk_stub.c
+    src/rhi/rhi_vk.c
+    src/rhi/glsl_transpile.cpp
 )
 if(WIN32)
     list(APPEND TE4_CORE_SOURCES src/windows/icon.rc)

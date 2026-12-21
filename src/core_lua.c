@@ -2162,6 +2162,7 @@ static int sdl_texture_bind(lua_State *L)
 
 static bool _CheckGL_Error(const char* GLcall, const char* file, const int line)
 {
+    if (rhi_get_backend() != RHI_BACKEND_OPENGL) return TRUE;
     GLenum errCode;
     if((errCode = glGetError())!=GL_NO_ERROR)
     {
@@ -2187,7 +2188,7 @@ static int sdl_texture_outline(lua_State *L)
 {
 	if (!fbo_active) return 0;
 
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 1);
+	RhiTex *t = (RhiTex*)auxiliar_checkclass(L, "gl{texture}", 1);
 	float x = luaL_checknumber(L, 2);
 	float y = luaL_checknumber(L, 3);
 	int w = luaL_checknumber(L, 4);
@@ -2198,70 +2199,47 @@ static int sdl_texture_outline(lua_State *L)
 	float a = luaL_checknumber(L, 9);
 	int i;
 
-	// Setup our FBO
-	// WARNING: this is a static, only one FBO is ever made, and never deleted, for some reasons
-	// deleting it makes the game crash when doing a chain lightning spell under luajit1 ... (yeah I know .. weird)
-	static GLuint fbo = 0;
-	if (!fbo) glGenFramebuffersEXT(1, &fbo);
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
-
-	// Now setup a texture to render to
-	GLuint *img = (GLuint*)lua_newuserdata(L, sizeof(GLuint));
+	RhiTex *img = (RhiTex*)lua_newuserdata(L, sizeof(RhiTex));
 	auxiliar_setclass(L, "gl{texture}", -1);
-	glGenTextures(1, img);
-	tfglBindTexture(GL_TEXTURE_2D, *img);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,  w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, *img, 0);
+	*img = rhi_tex_create_2d(w, h, RHI_TEX_FMT_RGBA8, NULL, 0, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_WRAP_REPEAT);
+	if (!*img) return 0;
 
-	GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
-	if(status != GL_FRAMEBUFFER_COMPLETE_EXT) return 0;
+	RhiFbo prev_fbo = rhi_fbo_get_bound();
+	rhi_fbo_begin_texture(*img, w, h);
 
-	// Set the viewport and save the old one
-	glPushAttrib(GL_VIEWPORT_BIT);
+	rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+	rhi_push_matrix();
+	rhi_load_identity();
+	rhi_ortho(0, w, 0, h, -101, 101);
+	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+	rhi_push_matrix();
+	rhi_load_identity();
 
-	glViewport(0, 0, w, h);
-	glMatrixMode(GL_PROJECTION);
-	glPushMatrix();
-	glLoadIdentity();
-	glOrtho(0, w, 0, h, -101, 101);
-	glMatrixMode( GL_MODELVIEW );
-
-	/* Reset The View */
-	glLoadIdentity( );
-
-	tglClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
-	glClear(GL_COLOR_BUFFER_BIT);
-	glLoadIdentity();
+	rhi_set_clear_color(0.0f, 0.0f, 0.0f, 0.0f);
+	rhi_clear(true, false);
 
 	/* Render to buffer: shadow */
-	tglBindTexture(GL_TEXTURE_2D, *t);
+	rhi_bind_texture(0, *t, false);
 
-	GLfloat texcoords[2*4] = {
+	float texcoords[2*4] = {
 		0, 0,
 		1, 0,
 		1, 1,
 		0, 1,
 	};
-	GLfloat vertices[2*4] = {
+	float vertices[2*4] = {
 		x,   y,
 		w+x, y,
 		w+x, h+y,
 		x,   h+y,
 	};
-	GLfloat colors[4*4] = {
+	float colors[4*4] = {
 		r, g, b, a,
 		r, g, b, a,
 		r, g, b, a,
 		r, g, b, a,
 	};
-	glColorPointer(4, GL_FLOAT, 0, colors);
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-
-	glDrawArrays(GL_QUADS, 0, 4);
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 
 	/* Render to buffer: original */
 	for (i = 0; i < 4*4; i++) colors[i] = 1;
@@ -2269,23 +2247,17 @@ static int sdl_texture_outline(lua_State *L)
 	vertices[2] = w; vertices[3] = 0;
 	vertices[4] = w; vertices[5] = h;
 	vertices[6] = 0; vertices[7] = h;
-	glDrawArrays(GL_QUADS, 0, 4);
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 
-	// Unbind texture from FBO and then unbind FBO
-	glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, 0, 0);
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gl_c_fbo);
-	// Restore viewport
-	glPopAttrib();
+	rhi_fbo_end_texture(prev_fbo);
 
-	// Cleanup
-	// No, dot not it's a static, see upwards
-//	CHECKGL(glDeleteFramebuffersEXT(1, &fbo));
+	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+	rhi_pop_matrix();
+	rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+	rhi_pop_matrix();
+	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
 
-	glMatrixMode(GL_PROJECTION);
-	glPopMatrix();
-	glMatrixMode( GL_MODELVIEW );
-
-	tglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+	rhi_set_clear_color(0.0f, 0.0f, 0.0f, 1.0f);
 
 	return 1;
 }
@@ -2990,14 +2962,12 @@ static int fbo_texture_bind(lua_State *L)
 	{
 		if (multitexture_active && shaders_active)
 		{
-			tglActiveTexture(GL_TEXTURE0+i);
-			tglBindTexture(GL_TEXTURE_2D, fbo->textures[0]);
-			tglActiveTexture(GL_TEXTURE0);
+			rhi_bind_texture(i, fbo->textures[0], false);
 		}
 	}
 	else
 	{
-		tglBindTexture(GL_TEXTURE_2D, fbo->textures[0]);
+		rhi_bind_texture(0, fbo->textures[0], false);
 	}
 
 	return 0;
@@ -3144,8 +3114,8 @@ static int gl_vertex_toscreen(lua_State *L) {
 
 	if (lua_isuserdata(L, 4))
 	{
-		GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 4);
-		tglBindTexture(GL_TEXTURE_2D, *t);
+		RhiTex *t = (RhiTex*)auxiliar_checkclass(L, "gl{texture}", 4);
+		rhi_bind_texture(0, *t, false);
 	}
 	else if (lua_toboolean(L, 4))
 	{
@@ -3153,7 +3123,7 @@ static int gl_vertex_toscreen(lua_State *L) {
 	}
 	else
 	{
-		tglBindTexture(GL_TEXTURE_2D, gl_tex_white);
+		rhi_bind_texture(0, (RhiTex)gl_tex_white, false);
 	}
 
 	float r = 1, g = 1, b = 1, a = 1;
@@ -3163,13 +3133,10 @@ static int gl_vertex_toscreen(lua_State *L) {
 		b = luaL_checknumber(L, 5);
 		a = luaL_checknumber(L, 5);
 	}
-	tglColor4f(r, g, b, a);
-	glTranslatef(x, y, 0);
-	glVertexPointer(2, GL_FLOAT, 0, vx->vertices);
-	glColorPointer(4, GL_FLOAT, 0, vx->colors);
-	glTexCoordPointer(2, GL_FLOAT, 0, vx->textures);
-	glDrawArrays(GL_QUADS, 0, vx->nb);
-	glTranslatef(-x, -y, 0);
+	rhi_set_color(r, g, b, a);
+	rhi_translate((float)x, (float)y, 0.0f);
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vx->vertices, vx->textures, NULL, vx->colors, vx->nb);
+	rhi_translate((float)-x, (float)-y, 0.0f);
 	return 0;
 }
 
