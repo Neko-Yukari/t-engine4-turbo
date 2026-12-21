@@ -10,6 +10,8 @@ on:
 jobs:
   build-win32:
     runs-on: windows-latest
+    permissions:
+      contents: write
     defaults:
       run:
         shell: msys2 {0}
@@ -27,7 +29,7 @@ jobs:
             mingw-w64-i686-gcc
             mingw-w64-i686-cmake
             mingw-w64-i686-ninja
-            mingw-w64-i686-make
+            make
             git
             zip
 
@@ -35,7 +37,7 @@ jobs:
         run: |
           cmake -S . -B build-win32 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="-O2" \
+            -DCMAKE_C_FLAGS="-O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -fcommon" \
             -DCMAKE_CXX_FLAGS="-O2"
 
       - name: Build t-engine.exe
@@ -45,6 +47,7 @@ jobs:
       - name: Package release archive
         run: |
           mkdir -p dist
+          strip --strip-unneeded build-win32/t-engine.exe
           cp build-win32/t-engine.exe dist/
           cp README.md COPYING dist/
           cd dist && zip -r ../t-engine4-turbo-1.7.6-win32.zip .
