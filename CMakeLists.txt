@@ -13,6 +13,7 @@ set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(TE4_ENABLE_DISCORD "Enable Discord RPC dynamic loader" ON)
+option(TE4_ENABLE_STEAM_BRIDGE "Enable dynamic runtime loader for game-shipped te4-steam.dll" ON)
 set(TE4_DEPS_DIR "" CACHE PATH "Optional local cache directory containing pre-cloned dependency sources")
 
 include(FetchContent)
@@ -364,6 +365,7 @@ target_compile_definitions(t-engine PRIVATE
     $<$<BOOL:${WIN32}>:SELFEXE_WINDOWS>
     $<$<BOOL:${WIN32}>:TENGINE_HOME_PATH="T-Engine">
     $<$<BOOL:${TE4_ENABLE_DISCORD}>:DISCORD_TE4>
+    $<$<BOOL:${TE4_ENABLE_STEAM_BRIDGE}>:STEAM_TE4>
 )
 
 if(MINGW)
