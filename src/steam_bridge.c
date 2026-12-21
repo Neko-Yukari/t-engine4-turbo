@@ -47,9 +47,9 @@ typedef void        (*fn_steam_free_mem)(void *p);
 typedef int32_t     (*fn_steam_count_files)(void);
 typedef const char* (*fn_steam_list_file)(int32_t idx);
 typedef void        (*fn_token_cb)(void *userdata, const void *ticket, uint32_t len);
-typedef bool        (*fn_steam_create_token)(void *userdata, fn_token_cb cb);
+typedef bool        (*fn_steam_create_token)(fn_token_cb cb, void *userdata);
 typedef void        (*fn_steam_grab_cancel)(void);
-typedef void        (*fn_mtx_cb)(void *userdata, bool ok);
+typedef void        (*fn_mtx_cb)(void *userdata, uint64_t order_id, bool authorized);
 typedef bool        (*fn_steam_wait_mtx)(fn_mtx_cb cb, void *userdata);
 
 static struct {
@@ -423,26 +423,14 @@ static int l_steam_list_ending(lua_State *L) {
 }
 
 static void steam_token_trampoline(void *userdata, const void *ticket, uint32_t len) {
-    if (!g_steam_L || g_ticket_cb_ref == LUA_NOREF) return;
+    if (!g_steam_L || (lua_State *)userdata != g_steam_L || g_ticket_cb_ref == LUA_NOREF) return;
     int ref = g_ticket_cb_ref;
     g_ticket_cb_ref = LUA_NOREF;
     lua_rawgeti(g_steam_L, LUA_REGISTRYINDEX, ref);
     luaL_unref(g_steam_L, LUA_REGISTRYINDEX, ref);
     if (ticket && len > 0) {
-        static const char hex[] = "0123456789abcdef";
-        char *hbuf = (char *)malloc(len * 2 + 1);
-        if (hbuf) {
-            const unsigned char *b = (const unsigned char *)ticket;
-            for (uint32_t i = 0; i < len; i++) {
-                hbuf[i * 2]     = hex[(b[i] >> 4) & 0xF];
-                hbuf[i * 2 + 1] = hex[b[i] & 0xF];
-            }
-            hbuf[len * 2] = '\0';
-            lua_pushlstring(g_steam_L, hbuf, len * 2);
-            free(hbuf);
-        } else {
-            lua_pushnil(g_steam_L);
-        }
+        /* Lua caller (PlayerProfile.lua / MainMenu.lua) calls ticket:toHex() on raw binary bytes */
+        lua_pushlstring(g_steam_L, (const char *)ticket, len);
     } else {
         lua_pushnil(g_steam_L);
     }
@@ -462,7 +450,8 @@ static int l_steam_session_ticket(lua_State *L) {
     }
     lua_pushvalue(L, 1);
     g_ticket_cb_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    S.create_token(NULL, steam_token_trampoline);
+    /* te4-steam.dll ABI: bool te4_steam_create_token(fn_token_cb cb, void *userdata) */
+    S.create_token(steam_token_trampoline, (void *)L);
     return 0;
 }
 
@@ -480,19 +469,27 @@ static int l_steam_cancel_grab(lua_State *L) {
 }
 
 static int l_steam_grab_addons(lua_State *L) {
-    /* Steam client automatically syncs subscribed workshop items into game/addons */
-    lua_pushboolean(L, FALSE);
+    /* Steam client automatically syncs subscribed workshop items; immediately signal "end" if cb passed */
+    if (lua_isfunction(L, 1)) {
+        lua_pushvalue(L, 1);
+        lua_pushliteral(L, "end");
+        docall(L, 1, 0);
+    }
+    lua_pushboolean(L, TRUE);
     return 1;
 }
 
-static void steam_mtx_trampoline(void *userdata, bool ok) {
-    if (!g_steam_L || g_mtx_cb_ref == LUA_NOREF) return;
+static void steam_mtx_trampoline(void *userdata, uint64_t order_id, bool authorized) {
+    if (!g_steam_L || (lua_State *)userdata != g_steam_L || g_mtx_cb_ref == LUA_NOREF) return;
     int ref = g_mtx_cb_ref;
     g_mtx_cb_ref = LUA_NOREF;
     lua_rawgeti(g_steam_L, LUA_REGISTRYINDEX, ref);
     luaL_unref(g_steam_L, LUA_REGISTRYINDEX, ref);
-    lua_pushboolean(g_steam_L, ok);
-    docall(g_steam_L, 1, 0);
+    char idbuf[32];
+    snprintf(idbuf, sizeof(idbuf), "%llu", (unsigned long long)order_id);
+    lua_pushstring(g_steam_L, idbuf);
+    lua_pushboolean(g_steam_L, authorized);
+    docall(g_steam_L, 2, 0);
 }
 
 static int l_steam_wait_mtx(lua_State *L) {
@@ -503,15 +500,17 @@ static int l_steam_wait_mtx(lua_State *L) {
     }
     lua_pushvalue(L, 1);
     g_mtx_cb_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    S.wait_mtx(steam_mtx_trampoline, NULL);
+    S.wait_mtx(steam_mtx_trampoline, (void *)L);
     return 0;
 }
 
 static const struct luaL_Reg steamlib[] = {
     {"exit",                       l_steam_exit},
+    {"appid",                      l_steam_get_appid},
     {"getAppId",                   l_steam_get_appid},
     {"openOverlayUrl",             l_steam_overlay_url},
     {"screenshot",                 l_steam_screenshot},
+    {"forwardAchievement",         l_steam_grant_achievement},
     {"grantAchievement",           l_steam_grant_achievement},
     {"checkDLC",                   l_steam_check_dlc},
     {"isCloudEnabled",             l_steam_is_cloud_enabled},
