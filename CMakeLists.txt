@@ -210,7 +210,7 @@ if(MINGW)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/luajit-build"
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${luajit_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/luajit-build/src-tree"
         COMMAND ${CMAKE_COMMAND} -DLUAJIT_SRC_DIR="${CMAKE_BINARY_DIR}/luajit-build/src-tree/src" -P "${CMAKE_SOURCE_DIR}/cmake/patch_luajit21.cmake"
-        COMMAND "${SH_EXECUTABLE}" -c "export PATH=\"${CC_DIR}:${SH_DIR}:$PATH\" && \"${MAKE_EXECUTABLE}\" -j4 -C \"${CMAKE_BINARY_DIR}/luajit-build/src-tree/src\" BUILDMODE=static TARGET_SYS=Windows HOST_CC=\"${LJ_CC}\" CC=\"${LJ_CC}\" XCFLAGS=\"-DLUAJIT_ENABLE_LUA52COMPAT=0 -I${CMAKE_SOURCE_DIR}/src/physfs\" libluajit.a"
+        COMMAND ${CMAKE_COMMAND} -E env "PATH=${CC_DIR};${SH_DIR};$ENV{PATH}" "${MAKE_EXECUTABLE}" -j4 -C "${CMAKE_BINARY_DIR}/luajit-build/src-tree/src" SHELL="${SH_EXECUTABLE}" BUILDMODE=static TARGET_SYS=Windows HOST_CC="${LJ_CC}" CC="${LJ_CC}" XCFLAGS="-DLUAJIT_ENABLE_LUA52COMPAT=0 -I${CMAKE_SOURCE_DIR}/src/physfs" libluajit.a
         COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_BINARY_DIR}/luajit-build/src-tree/src/libluajit.a" "${LUAJIT_LIB}"
         DEPENDS "${CMAKE_SOURCE_DIR}/cmake/patch_luajit21.cmake"
         COMMENT "Patching and building LuaJIT 2.1 static library (PhysFS-enabled)"
