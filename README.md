@@ -29,6 +29,10 @@ Designed to work alongside [**Faster ToME4**](https://te4.org/games/addons/tome/
    - Enables `NvOptimusEnablement` & `AmdPowerXpressRequestHighPerformance` exports so hybrid-GPU laptops prefer the discrete GPU.
    - Uses a 64 KB `te4_log.txt` buffer and adds `--no-log` / `TE4_NO_LOG=1`.
 
+7. **Dynamic `te4-steam.dll` Runtime Bridge (`src/steam_bridge.c`)**
+   - Contains **zero** closed-source Valve Steamworks SDK code; at runtime it dynamically resolves the C ABI exports of the game-shipped `te4-steam.dll` via `LoadLibraryA`.
+   - Enables true **Steam one-click launch** with Steam status, Steam Overlay, Steam Achievements, Steam session-ticket auto-login, and Steam Cloud sync. Gracefully falls back when `te4-steam.dll` is absent (non-Steam builds).
+
 ## Benchmarks
 
 Real-world measurement on Windows 11 (16-core Intel laptop, NVMe SSD, ToME4 1.7.6 with all 3 official DLCs + 10 addons, loading an existing character save without `--flush-stdout`):
@@ -56,7 +60,7 @@ Real-world measurement on Windows 11 (16-core Intel laptop, NVMe SSD, ToME4 1.7.
 2. Copy the built `t-engine.exe` into the Tales of Maj'Eyal game directory alongside `OpenAL32.dll`, `bootstrap/`, and `game/`.
 3. Recommended: also install [**Faster ToME4**](https://te4.org/games/addons/tome/faster) into `game/addons/`.
 
-> **Note on Steam Integration:** Because Valve's Steamworks SDK and DarkGod's `steamworks/luasteam.c` are closed-source and excluded from the GPL v3 source release, this open-source build runs with full `profiles.te4.org` online account support (online achievements, chat, character vault, hash validation) and loads all installed Steam Workshop addons from `game/addons/`, while Steam Overlay / Steam Cloud sync are not included.
+> **Note on Steam Integration:** Because `t-engine.exe` dynamically loads the game-shipped `te4-steam.dll` at runtime (without bundling any closed-source Steamworks SDK), replacing `t-engine.exe` in your Steam install preserves Steam one-click launch, Steam Overlay, Steam Achievements, Steam Cloud, and `profiles.te4.org` online validation.
 
 ## Building from Source (Windows MinGW 32-bit)
 
