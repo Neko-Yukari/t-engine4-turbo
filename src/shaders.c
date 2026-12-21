@@ -27,6 +27,7 @@
 #include "script.h"
 #include "useshader.h"
 #include "main.h"
+#include "te4_profiler.h"
 #include "shaders.h"
 #include "libtcod.h"
 
@@ -83,7 +84,9 @@ static GLuint loadShader(const char* code, GLuint type)
 {
 	GLuint v = glCreateShaderObjectARB(type);
 	glShaderSourceARB(v, 1, &code, 0);
+	TE4_PROF_BEGIN(_t_sh);
 	glCompileShaderARB(v);
+	TE4_PROF_END(TE4_PROF_SHADER_COMPILE, _t_sh);
 	CHECKGLSLCOMPILE(v, "inline");
 	printf("New GL Shader %d of type %d\n", v, type);
 	return v;
@@ -509,7 +512,9 @@ static int program_compile(lua_State *L)
 {
 	shader_type *p = (shader_type*)lua_touserdata(L, 1);
 
+	TE4_PROF_BEGIN(_t_lnk);
 	glLinkProgramARB(p->shader);
+	TE4_PROF_END(TE4_PROF_SHADER_COMPILE, _t_lnk);
 	CHECKGLSLLINK(p->shader);
 
 	CHECKGLSLVALID(p->shader);

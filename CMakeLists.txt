@@ -9,11 +9,13 @@ endif()
 project(t_engine4_turbo C CXX)
 
 set(CMAKE_C_STANDARD 11)
-set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(TE4_ENABLE_DISCORD "Enable Discord RPC dynamic loader" ON)
 option(TE4_ENABLE_STEAM_BRIDGE "Enable dynamic runtime loader for game-shipped te4-steam.dll" ON)
+option(TE4_STATIC_OPENAL "Statically link OpenAL-Soft (WASAPI)" ON)
+option(TE4_ENABLE_VULKAN "Enable native Vulkan 1.1 RHI backend with glslang shader transpiler" ON)
 set(TE4_DEPS_DIR "" CACHE PATH "Optional local cache directory containing pre-cloned dependency sources")
 
 include(FetchContent)
@@ -136,8 +138,8 @@ set(SDL2IMAGE_TESTS OFF CACHE BOOL "" FORCE)
 set(SDL2IMAGE_VENDORED OFF CACHE BOOL "" FORCE)
 set(SDL2IMAGE_DEPS_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL2IMAGE_PNG ON CACHE BOOL "" FORCE)
-set(SDL2IMAGE_BACKEND_STB ON CACHE BOOL "" FORCE)
-set(SDL2IMAGE_JPG ON CACHE BOOL "" FORCE)
+set(SDL2IMAGE_BACKEND_STB OFF CACHE BOOL "" FORCE)
+set(SDL2IMAGE_JPG OFF CACHE BOOL "" FORCE)
 set(SDL2IMAGE_BMP ON CACHE BOOL "" FORCE)
 set(SDL2IMAGE_GIF ON CACHE BOOL "" FORCE)
 set(SDL2IMAGE_TIF OFF CACHE BOOL "" FORCE)
@@ -164,27 +166,66 @@ te4_declare_dep(SDL2_ttf https://github.com/libsdl-org/SDL_ttf.git release-2.22.
 FetchContent_MakeAvailable(SDL2_ttf)
 
 # ----------------------------------------------------------------------------
-# 6. OpenAL headers + import lib for game-shipped OpenAL32.dll
+# 6. OpenAL-Soft (static WASAPI by default; fallback to game-shipped DLL import lib)
 # ----------------------------------------------------------------------------
-te4_declare_dep(openal-soft https://github.com/kcat/openal-soft.git 1.23.1)
-FetchContent_Populate(openal-soft)
-set(OPENAL_INCLUDE_DIR "${openal-soft_SOURCE_DIR}/include")
+if(TE4_STATIC_OPENAL)
+    set(LIBTYPE STATIC CACHE STRING "" FORCE)
+    set(ALSOFT_UTILS OFF CACHE BOOL "" FORCE)
+    set(ALSOFT_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(ALSOFT_TESTS OFF CACHE BOOL "" FORCE)
+    set(ALSOFT_INSTALL OFF CACHE BOOL "" FORCE)
+    set(ALSOFT_UPDATE_BUILD_VERSION OFF CACHE BOOL "" FORCE)
+    set(ALSOFT_EAX OFF CACHE BOOL "" FORCE)
+    set(ALSOFT_EMBED_HRTF_DATA OFF CACHE BOOL "" FORCE)
+    set(ALSOFT_BACKEND_WASAPI ON CACHE BOOL "" FORCE)
+    set(ALSOFT_REQUIRE_WASAPI ON CACHE BOOL "" FORCE)
+    set(ALSOFT_BACKEND_DSOUND OFF CACHE BOOL "" FORCE)
+    set(ALSOFT_BACKEND_WINMM OFF CACHE BOOL "" FORCE)
+    te4_declare_dep(openal-soft https://github.com/kcat/openal-soft.git 1.23.1)
+    FetchContent_MakeAvailable(openal-soft)
+    set(OPENAL_INCLUDE_DIR "${openal-soft_SOURCE_DIR}/include")
+else()
+    te4_declare_dep(openal-soft https://github.com/kcat/openal-soft.git 1.23.1)
+    FetchContent_Populate(openal-soft)
+    set(OPENAL_INCLUDE_DIR "${openal-soft_SOURCE_DIR}/include")
 
-if(WIN32 AND MINGW)
-    find_program(DLLTOOL_EXECUTABLE NAMES dlltool i686-w64-mingw32-dlltool)
-    set(OPENAL_IMPORT_LIB "${CMAKE_BINARY_DIR}/libOpenAL32.a")
-    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
-        set(DLLTOOL_ARGS -m i386 -f --32)
-    else()
-        set(DLLTOOL_ARGS -m i386:x86-64)
+    if(WIN32 AND MINGW)
+        find_program(DLLTOOL_EXECUTABLE NAMES dlltool i686-w64-mingw32-dlltool)
+        set(OPENAL_IMPORT_LIB "${CMAKE_BINARY_DIR}/libOpenAL32.a")
+        if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+            set(DLLTOOL_ARGS -m i386 -f --32)
+        else()
+            set(DLLTOOL_ARGS -m i386:x86-64)
+        endif()
+        add_custom_command(
+            OUTPUT "${OPENAL_IMPORT_LIB}"
+            COMMAND "${DLLTOOL_EXECUTABLE}" ${DLLTOOL_ARGS} -d "${CMAKE_SOURCE_DIR}/cmake/defs/OpenAL32.def" -l "${OPENAL_IMPORT_LIB}"
+            DEPENDS "${CMAKE_SOURCE_DIR}/cmake/defs/OpenAL32.def"
+            COMMENT "Generating OpenAL32 import library"
+        )
+        add_custom_target(openal_import_lib DEPENDS "${OPENAL_IMPORT_LIB}")
     endif()
-    add_custom_command(
-        OUTPUT "${OPENAL_IMPORT_LIB}"
-        COMMAND "${DLLTOOL_EXECUTABLE}" ${DLLTOOL_ARGS} -d "${CMAKE_SOURCE_DIR}/cmake/defs/OpenAL32.def" -l "${OPENAL_IMPORT_LIB}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/cmake/defs/OpenAL32.def"
-        COMMENT "Generating OpenAL32 import library"
-    )
-    add_custom_target(openal_import_lib DEPENDS "${OPENAL_IMPORT_LIB}")
+endif()
+
+# ----------------------------------------------------------------------------
+# 6b. Vulkan-Headers (headers-only, dynamic loader) + static glslang (14.3.0)
+# ----------------------------------------------------------------------------
+if(TE4_ENABLE_VULKAN)
+    te4_declare_dep(vulkan_headers https://github.com/KhronosGroup/Vulkan-Headers.git v1.3.296)
+    FetchContent_Populate(vulkan_headers)
+    set(VULKAN_HEADERS_INCLUDE_DIR "${vulkan_headers_SOURCE_DIR}/include")
+
+    set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+    set(ALLOW_EXTERNAL_SPIRV_TOOLS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_PCH OFF CACHE BOOL "" FORCE)
+    te4_declare_dep(glslang https://github.com/KhronosGroup/glslang.git 14.3.0)
+    FetchContent_MakeAvailable(glslang)
 endif()
 
 # ----------------------------------------------------------------------------
@@ -197,11 +238,17 @@ set(LUAJIT_LIB "${CMAKE_BINARY_DIR}/luajit-build/libluajit.a")
 
 if(MINGW)
     find_program(MAKE_EXECUTABLE NAMES mingw32-make make)
-    find_program(SH_EXECUTABLE NAMES sh HINTS "C:/Program Files/Git/usr/bin" "C:/msys64/usr/bin")
+    get_filename_component(MAKE_DIR "${MAKE_EXECUTABLE}" DIRECTORY)
+    find_program(SH_EXECUTABLE NAMES sh HINTS "${MAKE_DIR}" "C:/msys64/usr/bin" "C:/Program Files/Git/usr/bin")
     get_filename_component(CC_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
     get_filename_component(SH_DIR "${SH_EXECUTABLE}" DIRECTORY)
     string(REPLACE "\\" "/" _TE4_ENV_PATH "$ENV{PATH}")
     string(REGEX REPLACE "/+$" "" _TE4_ENV_PATH "${_TE4_ENV_PATH}")
+    if(SH_EXECUTABLE AND NOT SH_EXECUTABLE MATCHES " ")
+        set(LJ_SHELL_ARG SHELL="${SH_EXECUTABLE}")
+    else()
+        set(LJ_SHELL_ARG)
+    endif()
     if(CMAKE_SIZEOF_VOID_P EQUAL 4)
         set(LJ_CC "${CMAKE_C_COMPILER} -m32")
     else()
@@ -212,7 +259,7 @@ if(MINGW)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/luajit-build"
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${luajit_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/luajit-build/src-tree"
         COMMAND ${CMAKE_COMMAND} -DLUAJIT_SRC_DIR="${CMAKE_BINARY_DIR}/luajit-build/src-tree/src" -P "${CMAKE_SOURCE_DIR}/cmake/patch_luajit21.cmake"
-        COMMAND ${CMAKE_COMMAND} -E env "PATH=${CC_DIR};${SH_DIR};${_TE4_ENV_PATH}" -- "${MAKE_EXECUTABLE}" -j4 -C "${CMAKE_BINARY_DIR}/luajit-build/src-tree/src" SHELL="${SH_EXECUTABLE}" BUILDMODE=static TARGET_SYS=Windows HOST_CC="${LJ_CC}" CC="${LJ_CC}" XCFLAGS="-DLUAJIT_ENABLE_LUA52COMPAT=0 -I${CMAKE_SOURCE_DIR}/src/physfs" libluajit.a
+        COMMAND ${CMAKE_COMMAND} -E env "PATH=${CC_DIR};${SH_DIR};${_TE4_ENV_PATH}" -- "${MAKE_EXECUTABLE}" -j4 -C "${CMAKE_BINARY_DIR}/luajit-build/src-tree/src" ${LJ_SHELL_ARG} BUILDMODE=static TARGET_SYS=Windows HOST_CC="${LJ_CC}" CC="${LJ_CC}" XCFLAGS="-DLUAJIT_ENABLE_LUA52COMPAT=0 -I${CMAKE_SOURCE_DIR}/src/physfs" libluajit.a
         COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_BINARY_DIR}/luajit-build/src-tree/src/libluajit.a" "${LUAJIT_LIB}"
         DEPENDS "${CMAKE_SOURCE_DIR}/cmake/patch_luajit21.cmake"
         COMMENT "Patching and building LuaJIT 2.1 static library (PhysFS-enabled)"
@@ -248,6 +295,9 @@ set(TE4_COMMON_INCLUDES
     "${ogg_SOURCE_DIR}/include"
     "${ogg_BINARY_DIR}/include"
 )
+if(TE4_ENABLE_VULKAN)
+    list(APPEND TE4_COMMON_INCLUDES "${VULKAN_HEADERS_INCLUDE_DIR}" "${glslang_SOURCE_DIR}")
+endif()
 
 # PhysFS + minizip (using SIMD zlib-ng!)
 set(PHYSFS_SOURCES
@@ -355,7 +405,7 @@ endif()
 
 add_executable(t-engine WIN32 ${TE4_CORE_SOURCES})
 add_dependencies(t-engine luajit21_build)
-if(WIN32 AND MINGW)
+if(WIN32 AND MINGW AND NOT TE4_STATIC_OPENAL)
     add_dependencies(t-engine openal_import_lib)
 endif()
 
@@ -368,6 +418,9 @@ target_compile_definitions(t-engine PRIVATE
     $<$<BOOL:${WIN32}>:TENGINE_HOME_PATH="T-Engine">
     $<$<BOOL:${TE4_ENABLE_DISCORD}>:DISCORD_TE4>
     $<$<BOOL:${TE4_ENABLE_STEAM_BRIDGE}>:STEAM_TE4>
+    $<$<BOOL:${TE4_STATIC_OPENAL}>:AL_LIBTYPE_STATIC>
+    $<$<BOOL:${TE4_ENABLE_VULKAN}>:TE4_ENABLE_VULKAN>
+    $<$<BOOL:${TE4_ENABLE_VULKAN}>:VK_NO_PROTOTYPES>
 )
 
 if(MINGW)
@@ -408,9 +461,21 @@ target_link_libraries(t-engine PRIVATE
     zlib
 )
 
+if(TE4_STATIC_OPENAL)
+    target_link_libraries(t-engine PRIVATE OpenAL)
+    if(WIN32 AND MINGW)
+        target_link_libraries(t-engine PRIVATE ole32 winmm avrt ksuser uuid)
+    endif()
+elseif(WIN32 AND MINGW)
+    target_link_libraries(t-engine PRIVATE "${OPENAL_IMPORT_LIB}")
+endif()
+
+if(TE4_ENABLE_VULKAN)
+    target_link_libraries(t-engine PRIVATE glslang SPIRV)
+endif()
+
 if(WIN32 AND MINGW)
     target_link_libraries(t-engine PRIVATE
-        "${OPENAL_IMPORT_LIB}"
         opengl32
         glu32
         wsock32

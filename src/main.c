@@ -41,6 +41,7 @@
 #include "music.h"
 #include "serial.h"
 #include "profile.h"
+#include "te4_profiler.h"
 #include "main.h"
 #include "te4web.h"
 #include "lua_externs.h"
@@ -51,9 +52,36 @@
 
 #define WIDTH 800
 #define HEIGHT 600
-#define DEFAULT_IDLE_FPS (2)
+#define DEFAULT_IDLE_FPS (30)
+#define DEFAULT_MINIMIZED_FPS (5)
 #define WINDOW_ICON_PATH ("/engines/default/data/gfx/te4-icon.png")
 #define JOY_DEADZONE 0.21
+#ifdef SELFEXE_WINDOWS
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+typedef HANDLE (WINAPI *PFN_CreateWaitableTimerExW)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+static HANDLE s_pacer_timer = NULL;
+static void pacer_init_win32(void) {
+	if (s_pacer_timer) return;
+	HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+	if (k32) {
+		PFN_CreateWaitableTimerExW fn = (PFN_CreateWaitableTimerExW)GetProcAddress(k32, "CreateWaitableTimerExW");
+		if (fn) s_pacer_timer = fn(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	}
+	if (!s_pacer_timer) s_pacer_timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+}
+static void pacer_sleep_us(int64_t wait_us) {
+	if (wait_us <= 0) return;
+	if (wait_us > 1500 && s_pacer_timer) {
+		LARGE_INTEGER due;
+		due.QuadPart = -((wait_us - 1000) * 10LL);
+		if (SetWaitableTimer(s_pacer_timer, &due, 0, NULL, NULL, FALSE)) {
+			WaitForSingleObject(s_pacer_timer, (DWORD)((wait_us / 1000) + 5));
+		}
+	}
+}
+#endif
 #ifdef SELFEXE_WINDOWS
 // Request dedicated high-performance GPU on hybrid graphics laptops (NVIDIA Optimus / AMD Switchable)
 __declspec( dllexport ) DWORD NvOptimusEnablement                = 0x00000001;
@@ -66,10 +94,18 @@ char *override_home = NULL;
 int g_argc = 0;
 char **g_argv;
 float screen_zoom = 1;
+int g_win_w = WIDTH;
+int g_win_h = HEIGHT;
+int g_drawable_w = WIDTH;
+int g_drawable_h = HEIGHT;
+bool g_vsync = FALSE;
+static bool g_minimized = FALSE;
+static bool g_focused = TRUE;
 SDL_Window *window = NULL;
 SDL_Surface *windowIconSurface = NULL;
 SDL_GLContext maincontext; /* Our opengl context handle */
 SDL_Joystick* gamepad = NULL;
+SDL_GameController* gamecontroller = NULL;
 bool is_fullscreen = FALSE;
 bool is_borderless = FALSE;
 static lua_State *L = NULL;
@@ -705,67 +741,53 @@ void call_draw(int nb_keyframes)
 
 long total_keyframes = 0;
 redraw_type_t current_redraw_type = redraw_type_normal;
+static Uint64 s_perf_freq = 0;
+static Uint64 s_next_frame_pc = 0;
+static Uint64 s_last_redraw_pc = 0;
+
 void on_redraw()
 {
-	static int Frames = 0;
-	static int T0     = 0;
-	static float nb_keyframes = 0;
-	static int last_keyframe = 0;
-	static float reference_fps = 30;
-	static int count_keyframes = 0;
+	static float nb_keyframes_acc = 0.0f;
 
-	/* Gather our frames per second */
-	Frames++;
-	if (!is_waiting()) {
+	if (!s_perf_freq) s_perf_freq = SDL_GetPerformanceFrequency();
+	Uint64 now_pc = SDL_GetPerformanceCounter();
+	float dt = 1.0f / 30.0f;
+	if (s_last_redraw_pc != 0 && s_perf_freq > 0) {
+		dt = (float)((double)(now_pc - s_last_redraw_pc) / (double)s_perf_freq);
+	}
+	s_last_redraw_pc = now_pc;
+
+	if (is_waiting()) {
+		dt = 0.0f;
+		nb_keyframes_acc = 0.0f;
+	} else {
 		int t = SDL_GetTicks();
 		if (!anims_paused) cur_frame_tick = t - frame_tick_paused_time;
-		if (t - T0 >= 1000) {
-			float seconds = (t - T0) / 1000.0;
-			float fps = Frames / seconds;
-			reference_fps = fps;
-//			printf("%d frames in %g seconds = %g FPS (%d keyframes)\n", Frames, seconds, fps, count_keyframes);
-			T0 = t;
-			Frames = 0;
-			last_keyframe = 0;
-			nb_keyframes = 0;
-			count_keyframes = 0;
-		}
-	}
-	else
-	{
-		// If we are waiting we ignore the fact that we are losing time, this way we never try to "catch up" later
-		T0 = SDL_GetTicks();
-		Frames = 0;
-		last_keyframe = 0;
-		nb_keyframes = 0;
-		count_keyframes = 0;
+		/* Clamp monotonic dt to prevent runaway catchup after window drag / alt-tab */
+		float max_dt = 3.0f / 30.0f;
+		if (dt < 0.0f) dt = 0.0f;
+		if (dt > max_dt) dt = max_dt;
 	}
 
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 	glLoadIdentity();
 
-	float step = 30 / reference_fps;
-	nb_keyframes += step;
-
-	int nb = ceilf(nb_keyframes);
-	count_keyframes += nb - last_keyframe;
-	total_keyframes += nb - last_keyframe;
-//	printf("keyframes: %f / %f by %f => %d\n", nb_keyframes, reference_fps, step, nb - (last_keyframe));
-	call_draw(nb - last_keyframe);
+	nb_keyframes_acc += dt * 30.0f;
+	int step_kf = (int)floorf(nb_keyframes_acc);
+	if (step_kf > 3) step_kf = 3;
+	nb_keyframes_acc -= (float)step_kf;
+	total_keyframes += step_kf;
+	call_draw(step_kf);
 
 	switch (current_redraw_type)
 	{
 	case redraw_type_user_screenshot:
 	case redraw_type_savefile_screenshot:
-		// glReadPixels reads from the back buffer, so skip swap when we're doing a screenshot.
 		break;
 	default:
-		//SDL_GL_SwapBuffers();
 		SDL_GL_SwapWindow(window);
 		break;
 	}
-
-	last_keyframe = nb;
 
 #ifdef STEAM_TE4
 	if (!no_steam) te4_steam_callbacks();
@@ -942,15 +964,11 @@ void setupRealtime(float freq)
 
 void setupDisplayTimer(int fps)
 {
-	SDL_mutexP(renderingLock);
-	
-	if (display_timer_id) SDL_RemoveTimer(display_timer_id);
+	if (fps < 1) fps = 1;
 	requested_fps = fps;
-	display_timer_id = SDL_AddTimer(1000 / fps, redraw_timer, NULL);
+	if (!s_perf_freq) s_perf_freq = SDL_GetPerformanceFrequency();
+	s_next_frame_pc = SDL_GetPerformanceCounter();
 	printf("[ENGINE] Setting requested FPS to %d (%d ms)\n", fps, 1000 / fps);
-	
-	SDL_mutexV(renderingLock);
-
 }
 
 
@@ -1019,13 +1037,11 @@ int resizeWindow(int width, int height)
 	return( TRUE );
 }
 
-/* @see main.h#resizeNeedsNewWindow */
+/* In-place borderless/fullscreen toggle never requires destroying the window or GPU context */
 extern bool resizeNeedsNewWindow(int w, int h, bool fullscreen, bool borderless)
 {
-	/* Note: w and h currently not a factor */
-	bool newWindowNeeded = window && ( (is_borderless && !borderless)
-										|| (!is_borderless && borderless) );
-	return (newWindowNeeded);
+	(void)w; (void)h; (void)fullscreen; (void)borderless;
+	return FALSE;
 }
 
 /* @see main.h#do_move */
@@ -1051,17 +1067,12 @@ void do_move(int w, int h) {
 
 	/* Jump back into fullscreen if necessary */
 	if (is_fullscreen) {
-		if (!SDL_SetWindowFullscreen(window, SDL_TRUE)) {
-			/* Fullscreen change successful */
+		if (!SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP)) {
 			is_fullscreen = SDL_TRUE;
-
 		} else {
-			/* Error switching fullscreen mode */
-			printf("[DO MOVE] Unable to return window"
-					" to fullscreen mode:  %s\n", SDL_GetError());
+			printf("[DO MOVE] Unable to return window to fullscreen mode: %s\n", SDL_GetError());
 			SDL_ClearError();
 		}
-
 	}
 
 }
@@ -1086,7 +1097,6 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 		SDL_DestroyWindow(window);
 		maincontext = 0;
 		window = 0;
-		screen = 0;
 		/* Clean up the old window icon */
 		SDL_FreeSurface(windowIconSurface);
 		windowIconSurface = 0;
@@ -1099,26 +1109,24 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 		window = SDL_CreateWindow("TE4",
 				(start_xpos == -1) ? SDL_WINDOWPOS_CENTERED : start_xpos,
 				(start_ypos == -1) ? SDL_WINDOWPOS_CENTERED : start_ypos, w, h,
-				SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL
-				| (!borderless ? SDL_WINDOW_RESIZABLE : 0)
-				| (fullscreen ? SDL_WINDOW_FULLSCREEN : 0)
+				SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI
+				| (!borderless && !fullscreen ? SDL_WINDOW_RESIZABLE : 0)
+				| (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
 				| (borderless ? SDL_WINDOW_BORDERLESS : 0)
 		);
-		if (window==NULL) {
+		if (window == NULL) {
 			printf("error opening screen: %s\n", SDL_GetError());
 			exit(1);
 		}
 		is_fullscreen = fullscreen;
 		is_borderless = borderless;
-		screen = SDL_GetWindowSurface(window);
 		maincontext = SDL_GL_CreateContext(window);
 		SDL_GL_MakeCurrent(window, maincontext);
+		SDL_GL_SetSwapInterval(g_vsync ? 1 : 0);
 		glewInit();
 
-		/* Set the window icon. */
-		windowIconSurface = IMG_Load_RW(PHYSFSRWOPS_openRead(WINDOW_ICON_PATH)
-				, TRUE);
-		SDL_SetWindowIcon(window, windowIconSurface);
+		windowIconSurface = IMG_Load_RW(PHYSFSRWOPS_openRead(WINDOW_ICON_PATH), TRUE);
+		if (windowIconSurface) SDL_SetWindowIcon(window, windowIconSurface);
 
 		if (!desktop_gamma_set) {
 			desktop_gamma = SDL_GetWindowBrightness(window);
@@ -1126,65 +1134,41 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 			printf("[GAMMA] Getting desktop gamma of %f\n", desktop_gamma);
 		}
 	} else {
-
-		/* SDL won't allow a fullscreen resolution change in one go.  Check. */
-		if (is_fullscreen) {
-			/* Drop out of fullscreen so we can change resolution. */
-			SDL_SetWindowFullscreen(window, SDL_FALSE);
-			is_fullscreen = 0;
-			mustPushEvent = 1; /* Actually just a maybe for now, confirmed later */
-
-		}
-
-		/* Update window size */
-		SDL_SetWindowSize(window, w, h);
-
-		/* Jump [back] into fullscreen if requested */
-		if (fullscreen) {
-			if (!SDL_SetWindowFullscreen(window, SDL_TRUE)) {
-				/* Fullscreen change successful */
-				is_fullscreen = SDL_TRUE;
-
+		/* In-place transition: never destroy window or GL/VK context */
+		if (fullscreen != is_fullscreen) {
+			if (!SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)) {
+				is_fullscreen = fullscreen;
 			} else {
-				/* Error switching fullscreen mode */
-				printf("[DO RESIZE] Unable to switch window"
-						" to fullscreen mode:  %s\n", SDL_GetError());
+				printf("[DO RESIZE] Unable to switch fullscreen mode: %s\n", SDL_GetError());
 				SDL_ClearError();
 			}
-
-		} else if (mustPushEvent) {
-			/* Handle fullscreen -> nonfullscreen transition */
-			/*
-			 * Our changes will get clobbered by an automatic event from
-			 * setWindowFullscreen.  Push an event to the event loop to make
-			 * sure these changes are applied after whatever that other
-			 * event throws.
-			 */
-			/* Create an event to push */
-			fsEvent.type = SDL_WINDOWEVENT;
-			fsEvent.window.timestamp = SDL_GetTicks();
-			fsEvent.window.windowID = SDL_GetWindowID(window);
-			// windowId
-			fsEvent.window.event = SDL_WINDOWEVENT_RESIZED;
-			fsEvent.window.data1 = w;
-			fsEvent.window.data2 = h;
-
-			/* Push the event, but don't bother waiting */
-			SDL_PushEvent(&fsEvent);
-			printf("[DO RESIZE]: pushed fullscreen compensation event\n");
-
 		}
-
-		/* Finally, update the screen info */
-		screen = SDL_GetWindowSurface(window);
-
+		if (!is_fullscreen) {
+			if (borderless != is_borderless) {
+				SDL_SetWindowBordered(window, borderless ? SDL_FALSE : SDL_TRUE);
+				SDL_SetWindowResizable(window, borderless ? SDL_FALSE : SDL_TRUE);
+				is_borderless = borderless;
+			}
+			SDL_SetWindowSize(window, w, h);
+		}
 	}
 
 	/* Check and see if SDL honored our resize request */
 	SDL_GetWindowSize(window, &aw, &ah);
-	printf("[DO RESIZE] Got: %dx%d (%d, %d)\n", aw, ah, is_fullscreen, borderless);
+	g_win_w = aw;
+	g_win_h = ah;
+	SDL_GL_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+	if (g_drawable_w <= 0 || g_drawable_h <= 0) {
+		g_drawable_w = aw;
+		g_drawable_h = ah;
+	}
+	{
+		SDL_Rect ime_rect = { 0, g_win_h - 40, g_win_w, 40 };
+		SDL_SetTextInputRect(&ime_rect);
+	}
+	printf("[DO RESIZE] Got: %dx%d (drawable %dx%d, fs=%d, borderless=%d)\n", aw, ah, g_drawable_w, g_drawable_h, is_fullscreen, is_borderless);
 	SDL_GL_MakeCurrent(window, maincontext);
-	resizeWindow(aw, ah);
+	resizeWindow(g_drawable_w, g_drawable_h);
 
 }
 
@@ -1285,8 +1269,10 @@ void boot_lua(int state, bool rebooting, int argc, char *argv[])
 #endif
 
 		// Run bootstrapping
+		TE4_PROF_BEGIN(_t_boot_lua);
 		if (!luaL_loadfile(L, "/bootstrap/boot.lua"))
 		{
+			TE4_PROF_END(TE4_PROF_LUA_LOADFILE, _t_boot_lua);
 			docall(L, 0, 0);
 		}
 		// Could not load bootstrap! Try to mount the engine from working directory as last resort
@@ -1328,8 +1314,10 @@ void boot_lua(int state, bool rebooting, int argc, char *argv[])
 		printf("Running lua loader code...\n");
 
 		// And run the lua engine scripts
+		TE4_PROF_BEGIN(_t_init_lua);
 		if (!luaL_loadfile(L, "/loader/init.lua"))
 		{
+			TE4_PROF_END(TE4_PROF_LUA_LOADFILE, _t_init_lua);
 			if (core_def->reboot_engine) lua_pushstring(L, core_def->reboot_engine); else lua_pushnil(L);
 			if (core_def->reboot_engine_version) lua_pushstring(L, core_def->reboot_engine_version); else lua_pushnil(L);
 			if (core_def->reboot_module) lua_pushstring(L, core_def->reboot_module); else lua_pushnil(L);
@@ -1401,31 +1389,24 @@ void cleanupTimerLock(SDL_mutex *lock, SDL_TimerID *timer
 void handleIdleTransition(int goIdle)
 {
 	if (forbid_idle_mode) return;
-
-	/* Only allow if a display timer is already running. */
-	if (display_timer_id) {
-		if (goIdle) {
-			/* Make sure this isn't an idle->idle transition */
-			if (requested_fps != requested_fps_idle) {
-				requested_fps_idle_saved = requested_fps;
-				setupDisplayTimer(requested_fps_idle);
-			}
-
-		} else if (requested_fps_idle_saved && (requested_fps != requested_fps_idle_saved)) {
-			/* Made sure this wasn't a nonidle->nonidle */
-			setupDisplayTimer(requested_fps_idle_saved);
+	g_focused = !goIdle;
+	if (goIdle) {
+		if (requested_fps != requested_fps_idle) {
+			requested_fps_idle_saved = requested_fps;
+			setupDisplayTimer(g_minimized ? DEFAULT_MINIMIZED_FPS : requested_fps_idle);
 		}
-
-		if (current_game != LUA_NOREF)
-		{
-			lua_rawgeti(L, LUA_REGISTRYINDEX, current_game);
-			lua_pushstring(L, "idling");
-			lua_gettable(L, -2);
-			lua_remove(L, -2);
-			lua_rawgeti(L, LUA_REGISTRYINDEX, current_game);
-			lua_pushboolean(L, !goIdle);
-			docall(L, 2, 0);
-		}
+	} else if (requested_fps_idle_saved && (requested_fps != requested_fps_idle_saved)) {
+		setupDisplayTimer(requested_fps_idle_saved);
+	}
+	if (current_game != LUA_NOREF)
+	{
+		lua_rawgeti(L, LUA_REGISTRYINDEX, current_game);
+		lua_pushstring(L, "idling");
+		lua_gettable(L, -2);
+		lua_remove(L, -2);
+		lua_rawgeti(L, LUA_REGISTRYINDEX, current_game);
+		lua_pushboolean(L, !goIdle);
+		docall(L, 2, 0);
 	}
 }
 
@@ -1446,11 +1427,14 @@ int main(int argc, char *argv[])
 	bool is_zygote = FALSE;
 	bool os_autoflush = FALSE;
 	bool no_web = FALSE;
+	bool profile_boot = FALSE;
 	FILE *logfile = NULL;
 	extern int requested_particle_threads;
 	{
 		const char *env_nolog = getenv("TE4_NO_LOG");
 		if (env_nolog && atoi(env_nolog) != 0) no_log = TRUE;
+		const char *env_prof = getenv("TE4_PROFILE_BOOT");
+		if (env_prof && atoi(env_prof) != 0) profile_boot = TRUE;
 	}
 
 	// Parse arguments
@@ -1483,7 +1467,10 @@ int main(int argc, char *argv[])
 		if (!strncmp(arg, "--no-sandbox", 12)) is_zygote = TRUE;
 		if (!strncmp(arg, "--logtofile", 11)) logtofile = TRUE;
 		if (!strncmp(arg, "--no-web", 8)) no_web = TRUE;
+		if (!strncmp(arg, "--vsync", 7)) g_vsync = TRUE;
+		if (!strncmp(arg, "--profile-boot", 14)) profile_boot = TRUE;
 	}
+	te4_prof_init(profile_boot ? 1 : 0);
 
 #ifdef SELFEXE_WINDOWS
 	logtofile = TRUE;
@@ -1512,7 +1499,11 @@ int main(int argc, char *argv[])
 	}
 #endif
 
-	if (!no_web) te4_web_load();
+	{
+		TE4_PROF_BEGIN(_t_web);
+		if (!no_web) te4_web_load();
+		TE4_PROF_END(TE4_PROF_INIT_WEBCORE, _t_web);
+	}
 
 	// Initialize display lock for thread safety.
 	renderingLock = SDL_CreateMutex();
@@ -1526,7 +1517,11 @@ int main(int argc, char *argv[])
 	if (!no_steam) te4_steam_init();
 #endif
 
-	init_openal();
+	{
+		TE4_PROF_BEGIN(_t_oal);
+		init_openal();
+		TE4_PROF_END(TE4_PROF_INIT_OPENAL, _t_oal);
+	}
 
 	// RNG init
 	init_gen_rand(time(NULL));
@@ -1538,7 +1533,7 @@ int main(int argc, char *argv[])
 	}
 
 	// initialize engine and set up resolution and depth
-	Uint32 flags=SDL_INIT_TIMER | SDL_INIT_JOYSTICK;
+	Uint32 flags = SDL_INIT_TIMER | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER;
 	if (SDL_Init (flags) < 0) {
 		printf("cannot initialize SDL: %s\n", SDL_GetError ());
 		return 1;
@@ -1549,50 +1544,71 @@ int main(int argc, char *argv[])
 		return 2;
 	}
 
-	if (SDL_NumJoysticks() >= 1) {
-		if (gamepad = SDL_JoystickOpen(0)) {
-			printf("Found gamepad, enabling support\n");
+	for (int j = 0; j < SDL_NumJoysticks(); j++) {
+		if (SDL_IsGameController(j)) {
+			gamecontroller = SDL_GameControllerOpen(j);
+			if (gamecontroller) {
+				printf("Found game controller: %s\n", SDL_GameControllerName(gamecontroller));
+				break;
+			}
 		}
 	}
+	if (!gamecontroller && SDL_NumJoysticks() >= 1) {
+		if ((gamepad = SDL_JoystickOpen(0))) {
+			printf("Found joystick, enabling support\n");
+		}
+	}
+#ifdef SELFEXE_WINDOWS
+	pacer_init_win32();
+#endif
+	s_perf_freq = SDL_GetPerformanceFrequency();
+	s_next_frame_pc = SDL_GetPerformanceCounter();
 
 	// Filter events, to catch the quit event
 	SDL_SetEventFilter(event_filter, NULL);
 
-	boot_lua(1, FALSE, argc, argv);
-
-	do_resize(WIDTH, HEIGHT, FALSE, FALSE, screen_zoom);
-	if (screen==NULL) {
-		printf("error opening screen: %s\n", SDL_GetError());
-		return 3;
-	}
-
-	SDL_SetWindowTitle(window, "T4Engine");
-	TTF_Init();
-
-	/* Sets up OpenGL double buffering */
-	resizeWindow(WIDTH, HEIGHT);
-
-	// Allow screensaver to work
-	SDL_EnableScreenSaver();
-	SDL_StartTextInput();
-
-	// Get OpenGL capabilities
-	multitexture_active = GLEW_ARB_multitexture;
-	shaders_active = GLEW_ARB_shader_objects;
-	fbo_active = GLEW_EXT_framebuffer_object || GLEW_ARB_framebuffer_object;
-	if (!multitexture_active) shaders_active = FALSE;
-	if (!GLEW_VERSION_2_1 || safe_mode)
 	{
-		multitexture_active = FALSE;
-		shaders_active = FALSE;
-		fbo_active = FALSE;
-	}
-	if (safe_mode) printf("Safe mode activated\n");
+		TE4_PROF_BEGIN(_t_boot_wall);
+		boot_lua(1, FALSE, argc, argv);
+
+		TE4_PROF_BEGIN(_t_sdl_rhi);
+		do_resize(WIDTH, HEIGHT, FALSE, FALSE, screen_zoom);
+		TE4_PROF_END(TE4_PROF_INIT_SDL_WINDOW_RHI, _t_sdl_rhi);
+		if (window == NULL) {
+			printf("error opening window: %s\n", SDL_GetError());
+			return 3;
+		}
+
+		SDL_SetWindowTitle(window, "T4Engine");
+		TTF_Init();
+
+		/* Sets up OpenGL double buffering */
+		resizeWindow(WIDTH, HEIGHT);
+
+		// Allow screensaver to work
+		SDL_EnableScreenSaver();
+		SDL_StartTextInput();
+
+		// Get OpenGL capabilities
+		multitexture_active = GLEW_ARB_multitexture;
+		shaders_active = GLEW_ARB_shader_objects;
+		fbo_active = GLEW_EXT_framebuffer_object || GLEW_ARB_framebuffer_object;
+		if (!multitexture_active) shaders_active = FALSE;
+		if (!GLEW_VERSION_2_1 || safe_mode)
+		{
+			multitexture_active = FALSE;
+			shaders_active = FALSE;
+			fbo_active = FALSE;
+		}
+		if (safe_mode) printf("Safe mode activated\n");
 
 //	setupDisplayTimer(30);
-	init_blank_surface();
+		init_blank_surface();
 
-	boot_lua(2, FALSE, argc, argv);
+		boot_lua(2, FALSE, argc, argv);
+		TE4_PROF_END(TE4_PROF_BOOT_MODULE_WALL, _t_boot_wall);
+		te4_prof_dump("boot");
+	}
 
 	pass_command_args(argc, argv);
 
@@ -1602,7 +1618,7 @@ int main(int argc, char *argv[])
 	SDL_Event event;
 	while (!exit_engine)
 	{
-		if (!isActive || tickPaused) SDL_WaitEvent(NULL);
+		if (!isActive) SDL_WaitEvent(NULL);
 
 #ifdef SELFEXE_WINDOWS
 		if (os_autoflush) _commit(_fileno(stdout));
@@ -1618,6 +1634,11 @@ int main(int argc, char *argv[])
 			case SDL_WINDOWEVENT:
 				switch (event.window.event)
 				{
+				case SDL_WINDOWEVENT_SIZE_CHANGED:
+					SDL_GetWindowSize(window, &g_win_w, &g_win_h);
+					SDL_GL_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+					if (g_drawable_w <= 0 || g_drawable_h <= 0) { g_drawable_w = g_win_w; g_drawable_h = g_win_h; }
+					break;
 				case SDL_WINDOWEVENT_RESIZED:
 					/* Note: SDL can't resize a fullscreen window, so don't bother! */
 					if (!is_fullscreen) {
@@ -1665,18 +1686,25 @@ int main(int argc, char *argv[])
 					break;
 
 				case SDL_WINDOWEVENT_SHOWN:
-				case SDL_WINDOWEVENT_FOCUS_GAINED:
+				case SDL_WINDOWEVENT_RESTORED:
+					g_minimized = FALSE;
 					SDL_SetModState(KMOD_NONE);
-					/* break from idle */
-					//printf("[EVENT HANDLER]: Got a SHOW/FOCUS_GAINED event, restoring full FPS.\n");
+					handleIdleTransition(0);
+					break;
+				case SDL_WINDOWEVENT_FOCUS_GAINED:
+					g_minimized = FALSE;
+					SDL_SetModState(KMOD_NONE);
 					handleIdleTransition(0);
 					break;
 
+				case SDL_WINDOWEVENT_MINIMIZED:
+					g_minimized = TRUE;
+					SDL_SetModState(KMOD_NONE);
+					if (!forbid_idle_mode) setupDisplayTimer(DEFAULT_MINIMIZED_FPS);
+					break;
 				case SDL_WINDOWEVENT_HIDDEN:
 				case SDL_WINDOWEVENT_FOCUS_LOST:
-					/* go idle */
 					SDL_SetModState(KMOD_NONE);
-					//printf("[EVENT HANDLER]: Got a HIDDEN/FOCUS_LOST event, going idle.\n");
 					handleIdleTransition(1);
 					break;
 				default:
@@ -1744,6 +1772,31 @@ int main(int argc, char *argv[])
 			SDL_mutexV(realtimeLock);
 		}
 
+		/* High-precision hybrid sleep+spin frame pacer & main-thread audio refill */
+		music_poll();
+		if (isActive && !exit_engine) {
+			int target_fps = requested_fps > 0 ? requested_fps : 60;
+			if (g_minimized && !forbid_idle_mode && target_fps > DEFAULT_MINIMIZED_FPS) target_fps = DEFAULT_MINIMIZED_FPS;
+			Uint64 frame_ticks = s_perf_freq / (Uint64)target_fps;
+			Uint64 now_pc = SDL_GetPerformanceCounter();
+			if (now_pc >= s_next_frame_pc) {
+				current_redraw_type = redraw_type_normal;
+				on_redraw();
+				s_next_frame_pc += frame_ticks;
+				if (now_pc > s_next_frame_pc + frame_ticks) {
+					s_next_frame_pc = now_pc + frame_ticks;
+				}
+			} else if (tickPaused) {
+				int64_t rem_us = (int64_t)(((double)(s_next_frame_pc - now_pc) * 1000000.0) / (double)s_perf_freq);
+#ifdef SELFEXE_WINDOWS
+				if (rem_us > 1500) pacer_sleep_us(rem_us);
+				else Sleep(0);
+#else
+				if (rem_us > 2000) SDL_Delay((Uint32)(rem_us / 1000 - 1));
+#endif
+			}
+		}
+
 		/* Reboot the lua engine */
 		if (core_def->corenum)
 		{
@@ -1752,8 +1805,11 @@ int main(int argc, char *argv[])
 			{
 				tickPaused = FALSE;
 				setupRealtime(0);
+				TE4_PROF_BEGIN(_t_reboot_wall);
 				boot_lua(1, TRUE, argc, argv);
 				boot_lua(2, TRUE, argc, argv);
+				TE4_PROF_END(TE4_PROF_TOME_LOAD_WALL, _t_reboot_wall);
+				te4_prof_dump("reboot");
 			}
 			// Clean up and tell the runner to run a different core
 			else
@@ -1779,9 +1835,10 @@ int main(int argc, char *argv[])
 	if (desktop_gamma_set) SDL_SetWindowBrightness(window, desktop_gamma);
 //	SDL_Quit();
 	printf("SDL shutdown complete\n");
-//	deinit_openal();
+	deinit_openal();
 	printf("OpenAL shutdown complete\n");
 	printf("Thanks for having fun!\n");
+	te4_prof_dump("exit");
 
 #ifdef SELFEXE_WINDOWS
 	fflush(stdout);

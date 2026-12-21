@@ -57,11 +57,9 @@ typedef struct Sound {
 	char *path;
 	ALuint static_source;
 	ALuint buffers[2];
-	unsigned loop:1, loaderShouldExit:1;
-	SDL_Thread *loaderThread;
-	SDL_mutex *mutex; /*used by cond, held by the loader thread while it is working*/
-	SDL_cond *cond; /*used by the main thread to wake up the loader thread, and by the loader thread to signal the main thread that it is done*/
+	unsigned loop:1, streaming_active:1, streaming_eof:1;
 	OggVorbis_File *vorbisFile;
+	struct Sound *next_stream;
 } Sound;
 
 typedef struct SoundSource {
@@ -73,6 +71,7 @@ typedef struct SoundSource {
 
 int init_openal();
 void deinit_openal();
+void music_poll();
 
 #endif
 

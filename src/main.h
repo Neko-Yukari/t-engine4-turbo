@@ -79,6 +79,11 @@ extern int g_argc;
 extern char **g_argv;
 extern char *override_home;
 extern float screen_zoom;
+extern int g_win_w;
+extern int g_win_h;
+extern int g_drawable_w;
+extern int g_drawable_h;
+extern bool g_vsync;
 extern bool forbid_idle_mode;
 
 /* Error handling */

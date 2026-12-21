@@ -27,10 +27,10 @@
 #include "tgl.h"
 #include "types.h"
 #include "main.h"
+#include "music.h"
 #include "lua_externs.h"
 
 extern SDL_Window *window;
-extern SDL_Surface *screen;
 
 static int wait_hooked = 0;
 static bool manual_ticks_enabled = FALSE;
@@ -46,13 +46,13 @@ static int draw_last_frame(lua_State *L)
 {
 	if (!bkg_t) return 0;
 
-	float w = screen->w / screen_zoom;
-	float h = screen->h / screen_zoom;
+	float w = g_drawable_w / screen_zoom;
+	float h = g_drawable_h / screen_zoom;
 
 	GLfloat btexcoords[2*4] = {
-		0, (float)screen->h/(float)bkg_realh,
-		(float)screen->w/(float)bkg_realw, (float)screen->h/(float)bkg_realh,
-		(float)screen->w/(float)bkg_realw, 0,
+		0, (float)g_drawable_h/(float)bkg_realh,
+		(float)g_drawable_w/(float)bkg_realw, (float)g_drawable_h/(float)bkg_realh,
+		(float)g_drawable_w/(float)bkg_realw, 0,
 		0, 0
 	};
 	GLfloat bcolors[4*4] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
@@ -96,6 +96,7 @@ static void hook_wait_display(lua_State *L, lua_Debug *ar)
 {
 	if (!manual_ticks_enabled) waited_count++;
 	SDL_PumpEvents();
+	music_poll();
 
 	static int last_tick = 0;
 	int now = SDL_GetTicks();
@@ -119,8 +120,8 @@ static int enable(lua_State *L)
 
 		SDL_GL_SwapWindow(window);
 
-		float w = screen->w;
-		float h = screen->h;
+		float w = g_drawable_w;
+		float h = g_drawable_h;
 
 		bkg_w = w;
 		bkg_h = h;

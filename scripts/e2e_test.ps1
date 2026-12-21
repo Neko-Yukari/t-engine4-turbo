@@ -11,7 +11,10 @@ param(
     [string]$GameDir = "D:\SteamLibrary\steamapps\common\TalesMajEyal",
     [string]$ExeName = "t-engine.exe",
     [string]$SaveRoot = "$env:USERPROFILE\T-Engine\4.0\tome\save",
-    [string]$OutDir = "C:\Users\81004\.gemini\antigravity-cli\brain\254ec6af-f09c-4c6b-bd37-4345e8797de0\scratch\e2e_out"
+    [string]$OutDir = "C:\Users\81004\.gemini\antigravity-cli\brain\254ec6af-f09c-4c6b-bd37-4345e8797de0\scratch\e2e_out",
+    [switch]$NoSteam,
+    [switch]$ProfileBoot,
+    [string[]]$ExtraArgs = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,6 +36,9 @@ public class WinInput {
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
@@ -45,6 +51,26 @@ public class WinInput {
     public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+
+    public static IntPtr FindGameWindow(uint targetPid) {
+        IntPtr best = IntPtr.Zero;
+        long bestArea = 0;
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid != targetPid) return true;
+            RECT r;
+            if (!GetWindowRect(hWnd, out r)) return true;
+            long area = (long)(r.Right - r.Left) * (long)(r.Bottom - r.Top);
+            if (area > bestArea) {
+                bestArea = area;
+                best = hWnd;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return best;
+    }
 
     public static void ForceFocus(IntPtr hWnd) {
         if (hWnd == IntPtr.Zero) return;
@@ -141,7 +167,10 @@ function Wait-LogPattern([System.Diagnostics.Process]$proc, [string]$logPath, [s
 
 function Focus-Game([System.Diagnostics.Process]$proc) {
     $proc.Refresh()
-    $hwnd = $proc.MainWindowHandle
+    $hwnd = [WinInput]::FindGameWindow([uint32]$proc.Id)
+    if ($hwnd -eq [IntPtr]::Zero) {
+        $hwnd = $proc.MainWindowHandle
+    }
     if ($hwnd -ne [IntPtr]::Zero) {
         [WinInput]::ForceFocus($hwnd)
         Start-Sleep -Milliseconds 300
@@ -163,9 +192,22 @@ Remove-Item -Force $logPath -ErrorAction SilentlyContinue
 $proc = $null
 $failed = $false
 try {
-    $env:SteamAppId = "259680"
-    Write-Host "[E2E] Launching $GameDir\$ExeName --flush-stdout (SteamAppId=259680)..."
-    $proc = Start-Process -FilePath (Join-Path $GameDir $ExeName) -ArgumentList "--flush-stdout" -WorkingDirectory $GameDir -PassThru
+    $launchArgs = @("--flush-stdout")
+    if ($NoSteam) {
+        Remove-Item Env:\SteamAppId -ErrorAction SilentlyContinue
+        $launchArgs += "--no-steam"
+    } else {
+        $env:SteamAppId = "259680"
+    }
+    if ($ProfileBoot) {
+        $launchArgs += "--profile-boot"
+    }
+    if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
+        $launchArgs += $ExtraArgs
+    }
+    $modeLabel = if ($NoSteam) { "NO-STEAM (isolated)" } else { "SteamAppId=259680" }
+    Write-Host "[E2E] Launching $GameDir\$ExeName $($launchArgs -join ' ') ($modeLabel)..."
+    $proc = Start-Process -FilePath (Join-Path $GameDir $ExeName) -ArgumentList $launchArgs -WorkingDirectory $GameDir -PassThru
 
     # Step 1: Wait for Steam init & Boot Main Menu ready + animated battle ticking
     $tBoot = Wait-LogPattern $proc $logPath "Wait finished, counted" 30
@@ -249,6 +291,7 @@ try {
     $savePipeOk = $fullLog -match "SAVEFILE PIPE"
 
     Write-Host "================ E2E SUMMARY ================"
+    Write-Host "  Mode          : $(if ($NoSteam) { 'OFFLINE (--no-steam)' } else { 'STEAM' })"
     Write-Host "  SteamAPI OK   : $steamOk"
     Write-Host "  Faster ToME4  : $fasterOk"
     Write-Host "  Savefile Pipe : $savePipeOk"
@@ -256,7 +299,20 @@ try {
     Write-Host "  Screenshots   : $OutDir\01..05_*.png"
     Write-Host "============================================="
 
-    if (-not $steamOk) { throw "ASSERT FAILED: SteamAPI did not initialize!" }
+    if ($ProfileBoot) {
+        $profLines = ($fullLog -split "`n") | Where-Object { $_ -match "^\[PROFILE:" }
+        if ($profLines) {
+            Write-Host "----------- PROFILER BREAKDOWN -----------"
+            $profLines | ForEach-Object { Write-Host $_.TrimEnd() }
+            Write-Host "------------------------------------------"
+        }
+    }
+
+    if ($NoSteam) {
+        if ($steamOk) { throw "ASSERT FAILED: SteamAPI initialized even though -NoSteam was requested!" }
+    } else {
+        if (-not $steamOk) { throw "ASSERT FAILED: SteamAPI did not initialize!" }
+    }
     if (-not $fasterOk) { throw "ASSERT FAILED: Faster ToME4 addon did not load!" }
     if ($luaErrs.Count -gt 0) {
         ($fullLog -split "`n" | Select-String -Pattern "Lua Error:" -Context 0,4 | Select-Object -First 10) | ForEach-Object { Write-Host $_ }

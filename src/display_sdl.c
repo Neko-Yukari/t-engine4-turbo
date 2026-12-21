@@ -22,7 +22,6 @@
 #include <stdlib.h>
 
 #define DISPLAY_CHAR_SIZE  16
-SDL_Surface *screen = NULL;
 
 void display_put_char(SDL_Surface *surface, char c, int x, int y, int r, int g, int b)
 {
@@ -39,7 +38,7 @@ void display_put_char(SDL_Surface *surface, char c, int x, int y, int r, int g, 
 		rect.w = rect.h = DISPLAY_CHAR_SIZE - 1;
 	}
 
-	SDL_FillRect(surface, &rect, SDL_MapRGB(screen->format, r, g, b));
+	SDL_FillRect(surface, &rect, SDL_MapRGBA(surface->format, r, g, b, 255));
 }
 
 void display_put_string(SDL_Surface *surface, const char *s, int x, int y, int r, int g, int b) {

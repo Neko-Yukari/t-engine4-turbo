@@ -15,6 +15,7 @@
 
 #define __PHYSICSFS_INTERNAL__
 #include "physfs_internal.h"
+#include "../te4_profiler.h"
 
 
 typedef struct __PHYSFS_DIRHANDLE__
@@ -2029,14 +2030,19 @@ PHYSFS_sint64 PHYSFS_read(PHYSFS_File *handle, void *buffer,
                           PHYSFS_uint32 objSize, PHYSFS_uint32 objCount)
 {
     FileHandle *fh = (FileHandle *) handle;
+    PHYSFS_sint64 ret;
+    TE4_PROF_BEGIN(_t_pfs_r);
 
     BAIL_IF_MACRO(!fh->forReading, ERR_FILE_ALREADY_OPEN_W, -1);
     BAIL_IF_MACRO(objSize == 0, NULL, 0);
     BAIL_IF_MACRO(objCount == 0, NULL, 0);
     if (fh->buffer != NULL)
-        return(doBufferedRead(fh, buffer, objSize, objCount));
+        ret = doBufferedRead(fh, buffer, objSize, objCount);
+    else
+        ret = fh->funcs->read(fh->opaque, buffer, objSize, objCount);
 
-    return(fh->funcs->read(fh->opaque, buffer, objSize, objCount));
+    TE4_PROF_END_BYTES(TE4_PROF_PHYSFS_IO, _t_pfs_r, (ret > 0) ? (uint64_t)ret * (uint64_t)objSize : 0);
+    return(ret);
 } /* PHYSFS_read */
 
 
@@ -2064,14 +2070,19 @@ PHYSFS_sint64 PHYSFS_write(PHYSFS_File *handle, const void *buffer,
                            PHYSFS_uint32 objSize, PHYSFS_uint32 objCount)
 {
     FileHandle *fh = (FileHandle *) handle;
+    PHYSFS_sint64 ret;
+    TE4_PROF_BEGIN(_t_pfs_w);
 
     BAIL_IF_MACRO(fh->forReading, ERR_FILE_ALREADY_OPEN_R, -1);
     BAIL_IF_MACRO(objSize == 0, NULL, 0);
     BAIL_IF_MACRO(objCount == 0, NULL, 0);
     if (fh->buffer != NULL)
-        return(doBufferedWrite(handle, buffer, objSize, objCount));
+        ret = doBufferedWrite(handle, buffer, objSize, objCount);
+    else
+        ret = fh->funcs->write(fh->opaque, buffer, objSize, objCount);
 
-    return(fh->funcs->write(fh->opaque, buffer, objSize, objCount));
+    TE4_PROF_END_BYTES(TE4_PROF_SAVE_WRITE, _t_pfs_w, (ret > 0) ? (uint64_t)ret * (uint64_t)objSize : 0);
+    return(ret);
 } /* PHYSFS_write */
 
 

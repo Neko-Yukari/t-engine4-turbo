@@ -33,6 +33,7 @@
 #include "zlib.h"
 #include "main.h"
 #include "useshader.h"
+#include "te4_profiler.h"
 #include "core_lua.h"
 #include "utf8proc/utf8proc.h"
 #include <math.h>
@@ -674,12 +675,12 @@ extern bool is_fullscreen;
 extern bool is_borderless;
 static int sdl_screen_size(lua_State *L)
 {
-	lua_pushnumber(L, screen->w / screen_zoom);
-	lua_pushnumber(L, screen->h / screen_zoom);
+	lua_pushnumber(L, g_drawable_w / screen_zoom);
+	lua_pushnumber(L, g_drawable_h / screen_zoom);
 	lua_pushboolean(L, is_fullscreen);
 	lua_pushboolean(L, is_borderless);
-	lua_pushnumber(L, screen->w);
-	lua_pushnumber(L, screen->h);
+	lua_pushnumber(L, g_drawable_w);
+	lua_pushnumber(L, g_drawable_h);
 	return 6;
 }
 
@@ -1783,7 +1784,9 @@ static int sdl_load_image(lua_State *L)
 	SDL_Surface **s = (SDL_Surface**)lua_newuserdata(L, sizeof(SDL_Surface*));
 	auxiliar_setclass(L, "sdl{surface}", -1);
 
+	TE4_PROF_BEGIN(_t_img);
 	*s = IMG_Load_RW(PHYSFSRWOPS_openRead(name), TRUE);
+	TE4_PROF_END(TE4_PROF_IMG_DECODE, _t_img);
 	if (!*s) return 0;
 
 	lua_pushnumber(L, (*s)->w);
@@ -1800,7 +1803,9 @@ static int sdl_load_image_mem(lua_State *L)
 	SDL_Surface **s = (SDL_Surface**)lua_newuserdata(L, sizeof(SDL_Surface*));
 	auxiliar_setclass(L, "sdl{surface}", -1);
 
+	TE4_PROF_BEGIN(_t_imgm);
 	*s = IMG_Load_RW(SDL_RWFromConstMem(data, len), TRUE);
+	TE4_PROF_END(TE4_PROF_IMG_DECODE, _t_imgm);
 	if (!*s) return 0;
 
 	lua_pushnumber(L, (*s)->w);
@@ -2362,7 +2367,7 @@ static int gl_scissor(lua_State *L)
 		float y = luaL_checknumber(L, 3);
 		float w = luaL_checknumber(L, 4);
 		float h = luaL_checknumber(L, 5);
-		y = screen->h / screen_zoom - y - h;
+		y = g_drawable_h / screen_zoom - y - h;
 		glScissor(x, y, w, h);
 	} else glDisable(GL_SCISSOR_TEST);
 	return 0;
@@ -3171,6 +3176,8 @@ static int sdl_get_png_screenshot(lua_State *L)
 	luaL_buffinit(L, &B);
 	png_set_write_fn(png_ptr, &B, png_write_data_fn, png_output_flush_fn);
 
+	png_set_compression_level(png_ptr, Z_BEST_SPEED);
+	png_set_filter(png_ptr, 0, PNG_FILTER_NONE | PNG_FILTER_SUB);
 	png_set_IHDR(png_ptr, info_ptr, width, height, 8, PNG_COLOR_TYPE_RGB,
 		PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
 
@@ -3202,7 +3209,9 @@ static int sdl_get_png_screenshot(lua_State *L)
 	}
 
 	png_set_rows(png_ptr, info_ptr, row_pointers);
+	TE4_PROF_BEGIN(_t_png1);
 	png_write_png(png_ptr, info_ptr, PNG_TRANSFORM_IDENTITY, NULL);
+	TE4_PROF_END(TE4_PROF_PNG_ENCODE, _t_png1);
 
 	png_destroy_write_struct(&png_ptr, &info_ptr);
 
@@ -3255,6 +3264,8 @@ static int gl_fbo_to_png(lua_State *L)
 	luaL_buffinit(L, &B);
 	png_set_write_fn(png_ptr, &B, png_write_data_fn, png_output_flush_fn);
 
+	png_set_compression_level(png_ptr, Z_BEST_SPEED);
+	png_set_filter(png_ptr, 0, PNG_FILTER_NONE | PNG_FILTER_SUB);
 	png_set_IHDR(png_ptr, info_ptr, width, height, 8, PNG_COLOR_TYPE_RGB,
 		PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
 
@@ -3286,7 +3297,9 @@ static int gl_fbo_to_png(lua_State *L)
 	}
 
 	png_set_rows(png_ptr, info_ptr, row_pointers);
+	TE4_PROF_BEGIN(_t_png1);
 	png_write_png(png_ptr, info_ptr, PNG_TRANSFORM_IDENTITY, NULL);
+	TE4_PROF_END(TE4_PROF_PNG_ENCODE, _t_png1);
 
 	png_destroy_write_struct(&png_ptr, &info_ptr);
 

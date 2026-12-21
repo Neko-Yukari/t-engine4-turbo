@@ -22,6 +22,7 @@
 #include "types.h"
 #include "physfs.h"
 #include "main.h"
+#include "tSDL.h"
 #include "steam-te4.h"
 #include "luasteam.h"
 
@@ -88,6 +89,93 @@ static char g_steam_ns[256] = "";
 static lua_State *g_steam_L = NULL;
 static int g_ticket_cb_ref = LUA_NOREF;
 static int g_mtx_cb_ref = LUA_NOREF;
+static uint32_t g_steam_gen = 1;
+static SDL_mutex *g_steam_q_mutex = NULL;
+
+typedef enum {
+    STEAM_EV_TOKEN = 1,
+    STEAM_EV_MTX = 2
+} steam_ev_kind_t;
+
+typedef struct {
+    steam_ev_kind_t kind;
+    uint32_t gen;
+    uint64_t order_id;
+    bool authorized;
+    uint8_t *ticket;
+    uint32_t ticket_len;
+} steam_ev_t;
+
+#define STEAM_Q_CAP 16
+static steam_ev_t g_steam_q[STEAM_Q_CAP];
+static int g_steam_q_head = 0;
+static int g_steam_q_tail = 0;
+static int g_steam_q_count = 0;
+
+static void steam_q_init(void) {
+    if (!g_steam_q_mutex) g_steam_q_mutex = SDL_CreateMutex();
+}
+
+static void steam_q_push(const steam_ev_t *ev) {
+    if (!g_steam_q_mutex) return;
+    SDL_LockMutex(g_steam_q_mutex);
+    if (g_steam_q_count < STEAM_Q_CAP) {
+        g_steam_q[g_steam_q_tail] = *ev;
+        g_steam_q_tail = (g_steam_q_tail + 1) % STEAM_Q_CAP;
+        g_steam_q_count++;
+    } else if (ev->ticket) {
+        free(ev->ticket);
+    }
+    SDL_UnlockMutex(g_steam_q_mutex);
+}
+
+static void steam_q_drain(void) {
+    if (!g_steam_q_mutex || !g_steam_L) return;
+    for (;;) {
+        steam_ev_t ev;
+        SDL_LockMutex(g_steam_q_mutex);
+        if (g_steam_q_count == 0) {
+            SDL_UnlockMutex(g_steam_q_mutex);
+            break;
+        }
+        ev = g_steam_q[g_steam_q_head];
+        g_steam_q_head = (g_steam_q_head + 1) % STEAM_Q_CAP;
+        g_steam_q_count--;
+        SDL_UnlockMutex(g_steam_q_mutex);
+
+        if (ev.gen != g_steam_gen) {
+            if (ev.ticket) free(ev.ticket);
+            continue;
+        }
+        if (ev.kind == STEAM_EV_TOKEN) {
+            if (g_ticket_cb_ref != LUA_NOREF) {
+                int ref = g_ticket_cb_ref;
+                g_ticket_cb_ref = LUA_NOREF;
+                lua_rawgeti(g_steam_L, LUA_REGISTRYINDEX, ref);
+                luaL_unref(g_steam_L, LUA_REGISTRYINDEX, ref);
+                if (ev.ticket && ev.ticket_len > 0) {
+                    lua_pushlstring(g_steam_L, (const char *)ev.ticket, ev.ticket_len);
+                } else {
+                    lua_pushnil(g_steam_L);
+                }
+                docall(g_steam_L, 1, 0);
+            }
+            if (ev.ticket) free(ev.ticket);
+        } else if (ev.kind == STEAM_EV_MTX) {
+            if (g_mtx_cb_ref != LUA_NOREF) {
+                int ref = g_mtx_cb_ref;
+                g_mtx_cb_ref = LUA_NOREF;
+                lua_rawgeti(g_steam_L, LUA_REGISTRYINDEX, ref);
+                luaL_unref(g_steam_L, LUA_REGISTRYINDEX, ref);
+                char idbuf[32];
+                snprintf(idbuf, sizeof(idbuf), "%llu", (unsigned long long)ev.order_id);
+                lua_pushstring(g_steam_L, idbuf);
+                lua_pushboolean(g_steam_L, ev.authorized);
+                docall(g_steam_L, 2, 0);
+            }
+        }
+    }
+}
 
 static void make_cloud_name(const char *file, char *out, size_t outsz) {
     while (*file == '/') file++;
@@ -154,6 +242,7 @@ bool te4_steam_isinit(void) {
 
 void te4_steam_callbacks(void) {
     if (S.initialized && S.callbacks) S.callbacks();
+    steam_q_drain();
 }
 
 void te4_steam_shutdown(void) {
@@ -423,18 +512,19 @@ static int l_steam_list_ending(lua_State *L) {
 }
 
 static void steam_token_trampoline(void *userdata, const void *ticket, uint32_t len) {
-    if (!g_steam_L || (lua_State *)userdata != g_steam_L || g_ticket_cb_ref == LUA_NOREF) return;
-    int ref = g_ticket_cb_ref;
-    g_ticket_cb_ref = LUA_NOREF;
-    lua_rawgeti(g_steam_L, LUA_REGISTRYINDEX, ref);
-    luaL_unref(g_steam_L, LUA_REGISTRYINDEX, ref);
+    uint32_t gen = (uint32_t)(uintptr_t)userdata;
+    steam_ev_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = STEAM_EV_TOKEN;
+    ev.gen = gen;
     if (ticket && len > 0) {
-        /* Lua caller (PlayerProfile.lua / MainMenu.lua) calls ticket:toHex() on raw binary bytes */
-        lua_pushlstring(g_steam_L, (const char *)ticket, len);
-    } else {
-        lua_pushnil(g_steam_L);
+        ev.ticket = (uint8_t *)malloc(len);
+        if (ev.ticket) {
+            memcpy(ev.ticket, ticket, len);
+            ev.ticket_len = len;
+        }
     }
-    docall(g_steam_L, 1, 0);
+    steam_q_push(&ev);
 }
 
 static int l_steam_session_ticket(lua_State *L) {
@@ -451,7 +541,7 @@ static int l_steam_session_ticket(lua_State *L) {
     lua_pushvalue(L, 1);
     g_ticket_cb_ref = luaL_ref(L, LUA_REGISTRYINDEX);
     /* te4-steam.dll ABI: bool te4_steam_create_token(fn_token_cb cb, void *userdata) */
-    S.create_token(steam_token_trampoline, (void *)L);
+    S.create_token(steam_token_trampoline, (void *)(uintptr_t)g_steam_gen);
     return 0;
 }
 
@@ -480,16 +570,14 @@ static int l_steam_grab_addons(lua_State *L) {
 }
 
 static void steam_mtx_trampoline(void *userdata, uint64_t order_id, bool authorized) {
-    if (!g_steam_L || (lua_State *)userdata != g_steam_L || g_mtx_cb_ref == LUA_NOREF) return;
-    int ref = g_mtx_cb_ref;
-    g_mtx_cb_ref = LUA_NOREF;
-    lua_rawgeti(g_steam_L, LUA_REGISTRYINDEX, ref);
-    luaL_unref(g_steam_L, LUA_REGISTRYINDEX, ref);
-    char idbuf[32];
-    snprintf(idbuf, sizeof(idbuf), "%llu", (unsigned long long)order_id);
-    lua_pushstring(g_steam_L, idbuf);
-    lua_pushboolean(g_steam_L, authorized);
-    docall(g_steam_L, 2, 0);
+    uint32_t gen = (uint32_t)(uintptr_t)userdata;
+    steam_ev_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = STEAM_EV_MTX;
+    ev.gen = gen;
+    ev.order_id = order_id;
+    ev.authorized = authorized;
+    steam_q_push(&ev);
 }
 
 static int l_steam_wait_mtx(lua_State *L) {
@@ -500,7 +588,7 @@ static int l_steam_wait_mtx(lua_State *L) {
     }
     lua_pushvalue(L, 1);
     g_mtx_cb_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    S.wait_mtx(steam_mtx_trampoline, (void *)L);
+    S.wait_mtx(steam_mtx_trampoline, (void *)(uintptr_t)g_steam_gen);
     return 0;
 }
 
@@ -535,6 +623,8 @@ static const struct luaL_Reg steamlib[] = {
 };
 
 int te4_steam_lua_init(lua_State *L) {
+    steam_q_init();
+    g_steam_gen++;
     g_steam_L = L;
     g_ticket_cb_ref = LUA_NOREF;
     g_mtx_cb_ref = LUA_NOREF;
