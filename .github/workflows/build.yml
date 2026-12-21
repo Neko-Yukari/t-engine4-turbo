@@ -38,7 +38,7 @@ jobs:
           cmake -S . -B build-win32 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="-O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -fcommon" \
-            -DCMAKE_CXX_FLAGS="-O2"
+            -DCMAKE_CXX_FLAGS="-O2 -include cstdint"
 
       - name: Build t-engine.exe
         run: |

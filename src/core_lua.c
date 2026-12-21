@@ -34,6 +34,7 @@
 #include "main.h"
 #include "useshader.h"
 #include "te4_profiler.h"
+#include "rhi/rhi.h"
 #include "core_lua.h"
 #include "utf8proc/utf8proc.h"
 #include <math.h>
@@ -264,59 +265,80 @@ static GLenum sdl_gl_texture_format(SDL_Surface *s) {
 }
 
 
-// allocate memory for a texture without copying pixels in
-// caller binds texture
-static char *largest_black = NULL;
-static int largest_size = 0;
-void make_texture_for_surface(SDL_Surface *s, int *fw, int *fh, bool clamp) {
-	// Paramétrage de la texture.
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-
-	// get the number of channels in the SDL surface
+// Native zero-copy pitched upload (no 64 MB static buffer, no POT padding on modern GPUs)
+static RhiTexFormat sdl_rhi_texture_format(SDL_Surface *s) {
 	GLint nOfColors = s->format->BytesPerPixel;
-	GLenum texture_format = sdl_gl_texture_format(s);
-
-	// In case we can't support NPOT textures round up to nearest POT
-	int realw=1;
-	int realh=1;
-
-	while (realw < s->w) realw *= 2;
-	while (realh < s->h) realh *= 2;
-
-	if (fw) *fw = realw;
-	if (fh) *fh = realh;
-	//printf("request size (%d,%d), producing size (%d,%d)\n",s->w,s->h,realw,realh);
-
-	if (!largest_black || largest_size < realw * realh * 4) {
-		if (largest_black) free(largest_black);
-		largest_black = calloc(realh*realw*4, sizeof(char));
-		largest_size = realh*realw*4;
-		printf("Upgrading black texture to size %d\n", largest_size);
+	if (nOfColors == 4) {
+		return (s->format->Rmask == 0x000000ff) ? RHI_TEX_FMT_RGBA8 : RHI_TEX_FMT_BGRA8;
 	}
-	glTexImage2D(GL_TEXTURE_2D, 0, nOfColors, realw, realh, 0, texture_format, GL_UNSIGNED_BYTE, largest_black);
-
-#ifdef _DEBUG
-	GLenum err = glGetError();
-	if (err != GL_NO_ERROR) {
-		printf("make_texture_for_surface: glTexImage2D : %s\n",gluErrorString(err));
+	if (nOfColors == 3 && s->format->Rmask == 0x000000ff) {
+		return RHI_TEX_FMT_RGB8;
 	}
-#endif
+	return RHI_TEX_FMT_RGBA8;
 }
 
-// copy pixels into previous allocated surface
-void copy_surface_to_texture(SDL_Surface *s) {
-	GLenum texture_format = sdl_gl_texture_format(s);
+static bool sdl_surface_is_native_rhi(SDL_Surface *s) {
+	int bpp = s->format->BytesPerPixel;
+	if (bpp == 4) return true;
+	if (bpp == 3 && s->format->Rmask == 0x000000ff) return true;
+	return false;
+}
 
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, s->w, s->h, texture_format, GL_UNSIGNED_BYTE, s->pixels);
-
-#ifdef _DEBUG
-	GLenum err = glGetError();
-	if (err != GL_NO_ERROR) {
-		printf("copy_surface_to_texture : glTexSubImage2D : %s\n",gluErrorString(err));
+static void upload_surface_to_rhi_tex(RhiTex tex, SDL_Surface *s) {
+	if (!s || s->w <= 0 || s->h <= 0 || !s->pixels) return;
+	if (sdl_surface_is_native_rhi(s)) {
+		rhi_tex_update_2d(tex, 0, 0, s->w, s->h, sdl_rhi_texture_format(s), s->pixels, s->pitch);
+		return;
 	}
-#endif
+	SDL_Surface *conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ABGR8888, 0);
+	if (!conv) return;
+	rhi_tex_update_2d(tex, 0, 0, conv->w, conv->h, RHI_TEX_FMT_RGBA8, conv->pixels, conv->pitch);
+	SDL_FreeSurface(conv);
+}
+
+static RhiTex make_rhi_texture_for_surface(SDL_Surface *s, int *fw, int *fh, bool clamp, bool nearest) {
+	bool npot = rhi_has_npot();
+	int realw = s->w;
+	int realh = s->h;
+	if (!npot) {
+		realw = 1; realh = 1;
+		while (realw < s->w) realw *= 2;
+		while (realh < s->h) realh *= 2;
+	}
+	if (fw) *fw = realw;
+	if (fh) *fh = realh;
+	RhiFilter mag_f = nearest ? RHI_FILTER_NEAREST : RHI_FILTER_LINEAR;
+	RhiWrap wrap = clamp ? RHI_WRAP_CLAMP : RHI_WRAP_REPEAT;
+
+	if (npot) {
+		if (sdl_surface_is_native_rhi(s)) {
+			return rhi_tex_create_2d(s->w, s->h, sdl_rhi_texture_format(s), s->pixels, s->pitch,
+			                         RHI_FILTER_LINEAR, mag_f, wrap);
+		}
+		SDL_Surface *conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ABGR8888, 0);
+		if (!conv) return 0;
+		RhiTex t = rhi_tex_create_2d(conv->w, conv->h, RHI_TEX_FMT_RGBA8, conv->pixels, conv->pitch,
+		                             RHI_FILTER_LINEAR, mag_f, wrap);
+		SDL_FreeSurface(conv);
+		return t;
+	}
+
+	RhiTexFormat fmt = sdl_rhi_texture_format(s);
+	RhiTex t = rhi_tex_create_2d(realw, realh, fmt, NULL, 0, RHI_FILTER_LINEAR, mag_f, wrap);
+	upload_surface_to_rhi_tex(t, s);
+	return t;
+}
+
+static void copy_surface_to_rhi_texture(RhiTex tex, SDL_Surface *s) {
+	upload_surface_to_rhi_tex(tex, s);
+}
+
+// Legacy wrappers kept for minimal churn
+void make_texture_for_surface(SDL_Surface *s, int *fw, int *fh, bool clamp) {
+	(void)s; (void)fw; (void)fh; (void)clamp;
+}
+void copy_surface_to_texture(SDL_Surface *s) {
+	(void)s;
 }
 
 
@@ -905,15 +927,12 @@ static void font_make_texture_line(lua_State *L, SDL_Surface *s, int id, bool is
 	}
 
 	lua_pushliteral(L, "_tex");
-	GLuint *t = (GLuint*)lua_newuserdata(L, sizeof(GLuint));
+	RhiTex *t = (RhiTex *)lua_newuserdata(L, sizeof(RhiTex));
 	auxiliar_setclass(L, "gl{texture}", -1);
 	lua_rawset(L, -3);
 
-	glGenTextures(1, t);
-	tfglBindTexture(GL_TEXTURE_2D, *t);
 	int fw, fh;
-	make_texture_for_surface(s, &fw, &fh, true);
-	copy_surface_to_texture(s);
+	*t = make_rhi_texture_for_surface(s, &fw, &fh, true, false);
 
 	lua_pushliteral(L, "_tex_w");
 	lua_pushnumber(L, fw);
@@ -1374,17 +1393,10 @@ static int gl_texture_to_sdl(lua_State *L)
 	SDL_Surface **s = (SDL_Surface**)lua_newuserdata(L, sizeof(SDL_Surface*));
 	auxiliar_setclass(L, "sdl{surface}", -1);
 
-	// Bind the texture to read
-	tglBindTexture(GL_TEXTURE_2D, *t);
-
-	// Get texture size
-	GLint w, h;
-	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
-	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
-//	printf("Making surface from texture %dx%d\n", w, h);
-	// Get texture data
-	GLubyte *tmp = calloc(w*h*4, sizeof(GLubyte));
-	glGetTexImage(GL_TEXTURE_2D, 0, GL_BGRA, GL_UNSIGNED_BYTE, tmp);
+	int w = 0, h = 0;
+	rhi_tex_get_size((RhiTex)*t, &w, &h);
+	unsigned char *tmp = (unsigned char *)calloc((size_t)w * (size_t)h * 4, 1);
+	rhi_tex_read_pixels((RhiTex)*t, RHI_TEX_FMT_BGRA8, tmp);
 
 	// Make sdl surface from it
 	*s = SDL_CreateRGBSurfaceFrom(tmp, w, h, 32, w*4, 0,0,0,0);
@@ -1563,28 +1575,18 @@ static int gl_texture_alter_sdm(lua_State *L) {
 	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 1);
 	bool doubleheight = lua_toboolean(L, 2);
 
-	// Bind the texture to read
-	tglBindTexture(GL_TEXTURE_2D, *t);
-
-	// Get texture size
-	GLint w, h, dh;
-	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
-	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+	int w = 0, h = 0, dh;
+	rhi_tex_get_size((RhiTex)*t, &w, &h);
 	dh = doubleheight ? h * 2 : h;
-	GLubyte *tmp = calloc(w*h*4, sizeof(GLubyte));
-	glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+	unsigned char *tmp = (unsigned char *)calloc((size_t)w * (size_t)h * 4, 1);
+	rhi_tex_read_pixels((RhiTex)*t, RHI_TEX_FMT_RGBA8, tmp);
 
-	GLubyte *sdm = calloc(w*dh*4, sizeof(GLubyte));
+	unsigned char *sdm = (unsigned char *)calloc((size_t)w * (size_t)dh * 4, 1);
 	build_sdm_ex(tmp, w, h, sdm, w, dh, 0, doubleheight ? h : 0);
-printf("==SDM %dx%d :: %dx%d\n", w,h,w,dh);
-	GLuint *st = (GLuint*)lua_newuserdata(L, sizeof(GLuint));
+	printf("==SDM %dx%d :: %dx%d\n", w, h, w, dh);
+	RhiTex *st = (RhiTex *)lua_newuserdata(L, sizeof(RhiTex));
 	auxiliar_setclass(L, "gl{texture}", -1);
-
-	glGenTextures(1, st);
-	tfglBindTexture(GL_TEXTURE_2D, *st);
-	glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-	glTexImage2D(GL_TEXTURE_2D, 0, 4, w, dh, 0, GL_RGBA, GL_UNSIGNED_BYTE, sdm);
+	*st = rhi_tex_create_2d(w, dh, RHI_TEX_FMT_RGBA8, sdm, 0, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP);
 
 	free(tmp);
 	free(sdm);
@@ -1619,11 +1621,9 @@ int init_blank_surface()
 		);
 	SDL_FillRect(s, NULL, SDL_MapRGBA(s->format, 255, 255, 255, 255));
 
-	glGenTextures(1, &gl_tex_white);
-	tfglBindTexture(GL_TEXTURE_2D, gl_tex_white);
 	int fw, fh;
-	make_texture_for_surface(s, &fw, &fh, false);
-	copy_surface_to_texture(s);
+	gl_tex_white = (int)make_rhi_texture_for_surface(s, &fw, &fh, false, false);
+	SDL_FreeSurface(s);
 	return gl_tex_white;
 }
 
@@ -1640,42 +1640,22 @@ static int gl_draw_quad(lua_State *L)
 
 	if (lua_isuserdata(L, 9))
 	{
-		GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 9);
-		tglBindTexture(GL_TEXTURE_2D, *t);
+		RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 9);
+		rhi_bind_texture(0, *t, false);
 	}
 	else if (lua_toboolean(L, 9))
 	{
-		// Do nothing, we keep the currently bound texture
+		// Keep currently bound texture
 	}
 	else
 	{
-		tfglBindTexture(GL_TEXTURE_2D, gl_tex_white);
+		rhi_bind_texture(0, (RhiTex)gl_tex_white, false);
 	}
 
-	GLfloat texcoords[2*4] = {
-		0, 0,
-		0, 1,
-		1, 1,
-		1, 0,
-	};
-	GLfloat colors[4*4] = {
-		r, g, b, a,
-		r, g, b, a,
-		r, g, b, a,
-		r, g, b, a,
-	};
-	glColorPointer(4, GL_FLOAT, 0, colors);
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-
-	GLfloat vertices[2*4] = {
-		x, y,
-		x, y + h,
-		x + w, y + h,
-		x + w, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-
-	glDrawArrays(GL_QUADS, 0, 4);
+	float texcoords[2*4] = { 0, 0, 0, 1, 1, 1, 1, 0 };
+	float colors[4*4] = { r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a };
+	float vertices[2*4] = { (float)x, (float)y, (float)x, (float)(y + h), (float)(x + w), (float)(y + h), (float)(x + w), (float)y };
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 	return 0;
 }
 
@@ -1697,16 +1677,16 @@ static int gl_draw_quad_part(lua_State *L)
 
 	if (lua_isuserdata(L, 10))
 	{
-		GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 10);
-		tglBindTexture(GL_TEXTURE_2D, *t);
+		RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 10);
+		rhi_bind_texture(0, *t, false);
 	}
 	else if (lua_toboolean(L, 10))
 	{
-		// Do nothing, we keep the currently bound texture
+		// Keep currently bound texture
 	}
 	else
 	{
-		tfglBindTexture(GL_TEXTURE_2D, gl_tex_white);
+		rhi_bind_texture(0, (RhiTex)gl_tex_white, false);
 	}
 
 	if (angle < 0) angle = 0;
@@ -1768,11 +1748,7 @@ static int gl_draw_quad_part(lua_State *L)
 	else if (quadrant < 1)             { vertices[i++] = xw; vertices[i++] = y; }
 	if (quadrant >= 0 && quadrant < 1) { vertices[i++] = midx + w * s; vertices[i++] = y; }
 
-	glColorPointer(4, GL_FLOAT, 0, colors);
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-
-	glDrawArrays(GL_TRIANGLE_FAN, 0, i / 2);
+	rhi_draw_arrays(RHI_PRIM_TRIANGLE_FAN, 2, vertices, texcoords, NULL, colors, i / 2);
 	return 0;
 }
 
@@ -1897,148 +1873,74 @@ static int sdl_surface_get_size(lua_State *L)
 }
 
 
-static void draw_textured_quad(int x, int y, int w, int h) {
-	// In case we can't support NPOT textures, the tex coords will be different
-	// it might be more elegant to store the actual texture width/height somewhere.
-	// it's possible to ask opengl for it but I have a suspicion that is slow.
-	int realw=1;
-	int realh=1;
-
+static void draw_textured_quad_colored(int x, int y, int w, int h, const float colors[16]) {
+	int realw = 1, realh = 1;
 	while (realw < w) realw *= 2;
 	while (realh < h) realh *= 2;
-
-	GLfloat texw = (GLfloat)w/realw;
-	GLfloat texh = (GLfloat)h/realh;
-
-	GLfloat texcoords[2*4] = {
-		0, 0,
-		0, texh,
-		texw, texh,
-		texw, 0,
-	};
-
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	GLfloat vertices[2*4] = {
-		x, y,
-		x, y + h,
-		x + w, y + h,
-		x + w, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-	glDrawArrays(GL_QUADS, 0, 4);
+	float texw = (float)w / (float)realw;
+	float texh = (float)h / (float)realh;
+	float texcoords[2*4] = { 0, 0, 0, texh, texw, texh, texw, 0 };
+	float vertices[2*4] = { (float)x, (float)y, (float)x, (float)(y + h), (float)(x + w), (float)(y + h), (float)(x + w), (float)y };
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 }
 
 static int sdl_surface_toscreen(lua_State *L)
 {
 	SDL_Surface **s = (SDL_Surface**)auxiliar_checkclass(L, "sdl{surface}", 1);
-	int x = luaL_checknumber(L, 2);
-	int y = luaL_checknumber(L, 3);
-	GLfloat colors[4*4] = {
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-	};
-	if (lua_isnumber(L, 4))
-	{
-		float r = luaL_checknumber(L, 4);
-		float g = luaL_checknumber(L, 5);
-		float b = luaL_checknumber(L, 6);
-		float a = luaL_checknumber(L, 7);
-		int i;
-		for (i = 0; i < 4; i++) {
-			colors[(4*i)+0] = r;
-			colors[(4*i)+1] = g;
-			colors[(4*i)+2] = b;
-			colors[(4*i)+3] = a;
-		}
+	int x = (int)luaL_checknumber(L, 2);
+	int y = (int)luaL_checknumber(L, 3);
+	float colors[4*4] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+	if (lua_isnumber(L, 4)) {
+		float r = (float)luaL_checknumber(L, 4), g = (float)luaL_checknumber(L, 5), b = (float)luaL_checknumber(L, 6), a = (float)luaL_checknumber(L, 7);
+		for (int i = 0; i < 4; i++) { colors[i*4+0]=r; colors[i*4+1]=g; colors[i*4+2]=b; colors[i*4+3]=a; }
 	}
-	glColorPointer(4, GL_FLOAT, 0, colors);
-
-	GLuint t;
-	glGenTextures(1, &t);
-	tfglBindTexture(GL_TEXTURE_2D, t);
-
-	make_texture_for_surface(*s, NULL, NULL, false);
-	copy_surface_to_texture(*s);
-	draw_textured_quad(x,y,(*s)->w,(*s)->h);
-
-	glDeleteTextures(1, &t);
-
+	RhiTex t = make_rhi_texture_for_surface(*s, NULL, NULL, false, false);
+	rhi_bind_texture(0, t, false);
+	draw_textured_quad_colored(x, y, (*s)->w, (*s)->h, colors);
+	rhi_tex_destroy(t);
 	return 0;
 }
 
 static int sdl_surface_toscreen_with_texture(lua_State *L)
 {
 	SDL_Surface **s = (SDL_Surface**)auxiliar_checkclass(L, "sdl{surface}", 1);
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 2);
-	int x = luaL_checknumber(L, 3);
-	int y = luaL_checknumber(L, 4);
-	GLfloat colors[4*4] = {
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-	};
-	if (lua_isnumber(L, 5))
-	{
-		float r = luaL_checknumber(L, 5);
-		float g = luaL_checknumber(L, 6);
-		float b = luaL_checknumber(L, 7);
-		float a = luaL_checknumber(L, 8);
-		int i;
-		for (i = 0; i < 4; i++) {
-			colors[(4*i)+0] = r;
-			colors[(4*i)+1] = g;
-			colors[(4*i)+2] = b;
-			colors[(4*i)+3] = a;
-		}
+	RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 2);
+	int x = (int)luaL_checknumber(L, 3);
+	int y = (int)luaL_checknumber(L, 4);
+	float colors[4*4] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+	if (lua_isnumber(L, 5)) {
+		float r = (float)luaL_checknumber(L, 5), g = (float)luaL_checknumber(L, 6), b = (float)luaL_checknumber(L, 7), a = (float)luaL_checknumber(L, 8);
+		for (int i = 0; i < 4; i++) { colors[i*4+0]=r; colors[i*4+1]=g; colors[i*4+2]=b; colors[i*4+3]=a; }
 	}
-	glColorPointer(4, GL_FLOAT, 0, colors);
-
-	tglBindTexture(GL_TEXTURE_2D, *t);
-
-	copy_surface_to_texture(*s);
-	draw_textured_quad(x,y,(*s)->w,(*s)->h);
-
+	copy_surface_to_rhi_texture(*t, *s);
+	rhi_bind_texture(0, *t, false);
+	draw_textured_quad_colored(x, y, (*s)->w, (*s)->h, colors);
 	return 0;
 }
 
 static int sdl_surface_update_texture(lua_State *L)
 {
 	SDL_Surface **s = (SDL_Surface**)auxiliar_checkclass(L, "sdl{surface}", 1);
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 2);
-
-	tglBindTexture(GL_TEXTURE_2D, *t);
-	copy_surface_to_texture(*s);
-
+	RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 2);
+	copy_surface_to_rhi_texture(*t, *s);
 	return 0;
 }
 
 static int sdl_surface_to_texture(lua_State *L)
 {
 	SDL_Surface **s = (SDL_Surface**)auxiliar_checkclass(L, "sdl{surface}", 1);
-	bool nearest = lua_toboolean(L, 2);
-	bool norepeat = lua_toboolean(L, 3);
-
-	GLuint *t = (GLuint*)lua_newuserdata(L, sizeof(GLuint));
+	bool nearest = lua_toboolean(L, 2) ? true : false;
+	bool norepeat = lua_toboolean(L, 3) ? true : false;
+	RhiTex *t = (RhiTex *)lua_newuserdata(L, sizeof(RhiTex));
 	auxiliar_setclass(L, "gl{texture}", -1);
-
-	glGenTextures(1, t);
-	tfglBindTexture(GL_TEXTURE_2D, *t);
-
 	int fw, fh;
-	make_texture_for_surface(*s, &fw, &fh, norepeat);
-	if (nearest) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	copy_surface_to_texture(*s);
-
+	*t = make_rhi_texture_for_surface(*s, &fw, &fh, norepeat, nearest);
 	lua_pushnumber(L, fw);
 	lua_pushnumber(L, fh);
 	lua_pushnumber(L, (double)fw / (*s)->w);
 	lua_pushnumber(L, (double)fh / (*s)->h);
 	lua_pushnumber(L, (*s)->w);
 	lua_pushnumber(L, (*s)->h);
-
 	return 7;
 }
 
@@ -2072,333 +1974,189 @@ static int sdl_surface_alpha(lua_State *L)
 
 static int sdl_free_texture(lua_State *L)
 {
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 1);
-	glDeleteTextures(1, t);
+	RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 1);
+	rhi_tex_destroy(*t);
+	*t = 0;
 	lua_pushnumber(L, 1);
-//	printf("freeing texture %d\n", *t);
 	return 1;
 }
 
 static int sdl_texture_toscreen(lua_State *L)
 {
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 1);
-	int x = luaL_checknumber(L, 2);
-	int y = luaL_checknumber(L, 3);
-	int w = luaL_checknumber(L, 4);
-	int h = luaL_checknumber(L, 5);
-	GLfloat colors[4*4] = {
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-	};
-	if (lua_isnumber(L, 6))
-	{
-		float r = luaL_checknumber(L, 6);
-		float g = luaL_checknumber(L, 7);
-		float b = luaL_checknumber(L, 8);
-		float a = luaL_checknumber(L, 9);
-		int i;
-		for (i = 0; i < 4; i++) {
-			colors[(4*i)+0] = r;
-			colors[(4*i)+1] = g;
-			colors[(4*i)+2] = b;
-			colors[(4*i)+3] = a;
-		}
+	RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 1);
+	int x = (int)luaL_checknumber(L, 2);
+	int y = (int)luaL_checknumber(L, 3);
+	int w = (int)luaL_checknumber(L, 4);
+	int h = (int)luaL_checknumber(L, 5);
+	float colors[4*4] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+	if (lua_isnumber(L, 6)) {
+		float r = (float)luaL_checknumber(L, 6), g = (float)luaL_checknumber(L, 7), b = (float)luaL_checknumber(L, 8), a = (float)luaL_checknumber(L, 9);
+		for (int i = 0; i < 4; i++) { colors[i*4+0]=r; colors[i*4+1]=g; colors[i*4+2]=b; colors[i*4+3]=a; }
 	}
-	glColorPointer(4, GL_FLOAT, 0, colors);
-
-	tglBindTexture(GL_TEXTURE_2D, *t);
-
-	GLfloat texcoords[2*4] = {
-		0, 0,
-		0, 1,
-		1, 1,
-		1, 0,
-	};
-
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	GLfloat vertices[2*4] = {
-		x, y,
-		x, y + h,
-		x + w, y + h,
-		x + w, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-	glDrawArrays(GL_QUADS, 0, 4);
+	rhi_bind_texture(0, *t, false);
+	float texcoords[2*4] = { 0, 0, 0, 1, 1, 1, 1, 0 };
+	float vertices[2*4] = { (float)x, (float)y, (float)x, (float)(y + h), (float)(x + w), (float)(y + h), (float)(x + w), (float)y };
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 	return 0;
 }
 
 static int sdl_texture_toscreen_highlight_hex(lua_State *L)
 {
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 1);
-	int x = luaL_checknumber(L, 2);
-	int y = luaL_checknumber(L, 3);
-	int w = luaL_checknumber(L, 4);
-	int h = luaL_checknumber(L, 5);
-
-	// A very slight gradient to give some definition to the texture
-	GLfloat colors[4*8] = {
-		0.9, 0.9, 0.9, 1,
-		0.9, 0.9, 0.9, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		0.9, 0.9, 0.9, 1,
-		0.8, 0.8, 0.8, 1,
-		0.8, 0.8, 0.8, 1,
-		0.9, 0.9, 0.9, 1,
+	RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 1);
+	int x = (int)luaL_checknumber(L, 2);
+	int y = (int)luaL_checknumber(L, 3);
+	int w = (int)luaL_checknumber(L, 4);
+	int h = (int)luaL_checknumber(L, 5);
+	float colors[4*8] = {
+		0.9f,0.9f,0.9f,1, 0.9f,0.9f,0.9f,1, 1,1,1,1, 1,1,1,1,
+		0.9f,0.9f,0.9f,1, 0.8f,0.8f,0.8f,1, 0.8f,0.8f,0.8f,1, 0.9f,0.9f,0.9f,1,
 	};
-	if (lua_isnumber(L, 6))
-	{
-		float r = luaL_checknumber(L, 6);
-		float g = luaL_checknumber(L, 7);
-		float b = luaL_checknumber(L, 8);
-		float a = luaL_checknumber(L, 9);
-		int i;
-		for (i = 0; i < 8; i++) {
-			colors[(4*i)+0] = r;
-			colors[(4*i)+1] = g;
-			colors[(4*i)+2] = b;
-			colors[(4*i)+3] = a;
-		}
+	if (lua_isnumber(L, 6)) {
+		float r = (float)luaL_checknumber(L, 6), g = (float)luaL_checknumber(L, 7), b = (float)luaL_checknumber(L, 8), a = (float)luaL_checknumber(L, 9);
+		for (int i = 0; i < 8; i++) { colors[i*4+0]=r; colors[i*4+1]=g; colors[i*4+2]=b; colors[i*4+3]=a; }
 	}
-	glColorPointer(4, GL_FLOAT, 0, colors);
-
-	tglBindTexture(GL_TEXTURE_2D, *t);
-
-	GLfloat texcoords[2*8] = {
-		0, 0,
-		0, 1,
-		1, 1,
-		1, 0,
-		1, 0,
-		1, 0,
-		1, 0,
-		1, 0,
+	rhi_bind_texture(0, *t, false);
+	float texcoords[2*8] = { 0,0, 0,1, 1,1, 1,0, 1,0, 1,0, 1,0, 1,0 };
+	float f = x - w / 6.0f;
+	float v = 4.0f * w / 3.0f;
+	float vertices[2*8] = {
+		x + 0.5f*v, y + 0.5f*h, f + 0.25f*v, (float)y, f, y + 0.5f*h, f + 0.25f*v, (float)(y + h),
+		f + 0.75f*v, (float)(y + h), f + v, y + 0.5f*h, f + 0.75f*v, (float)y, f + 0.25f*v, (float)y,
 	};
-
-	float f = x - w/6.0;
-	float v = 4.0*w/3.0;
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	GLfloat vertices[2*8] = {
-		x + 0.5*v,  y + 0.5*h,
-		f + 0.25*v, y,
-		f,          y + 0.5*h,
-		f + 0.25*v, y + h,
-		f + 0.75*v, y + h,
-		f + v,      y + 0.5*h,
-		f + 0.75*v, y,
-		f + 0.25*v, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-	glDrawArrays(GL_TRIANGLE_FAN, 0, 8);
+	rhi_draw_arrays(RHI_PRIM_TRIANGLE_FAN, 2, vertices, texcoords, NULL, colors, 8);
 	return 0;
 }
 
 static int sdl_texture_toscreen_full(lua_State *L)
 {
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 1);
-	int x = luaL_checknumber(L, 2);
-	int y = luaL_checknumber(L, 3);
-	int w = luaL_checknumber(L, 4);
-	int h = luaL_checknumber(L, 5);
-	int rw = luaL_checknumber(L, 6);
-	int rh = luaL_checknumber(L, 7);
-	GLfloat colors[4*4] = {
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-	};
-	if (lua_isnumber(L, 8))
-	{
-		float r = luaL_checknumber(L, 8);
-		float g = luaL_checknumber(L, 9);
-		float b = luaL_checknumber(L, 10);
-		float a = luaL_checknumber(L, 11);
-		int i;
-		for (i = 0; i < 4; i++) {
-			colors[(4*i)+0] = r;
-			colors[(4*i)+1] = g;
-			colors[(4*i)+2] = b;
-			colors[(4*i)+3] = a;
-		}
+	RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 1);
+	int x = (int)luaL_checknumber(L, 2);
+	int y = (int)luaL_checknumber(L, 3);
+	int w = (int)luaL_checknumber(L, 4);
+	int h = (int)luaL_checknumber(L, 5);
+	int rw = (int)luaL_checknumber(L, 6);
+	int rh = (int)luaL_checknumber(L, 7);
+	float colors[4*4] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+	if (lua_isnumber(L, 8)) {
+		float r = (float)luaL_checknumber(L, 8), g = (float)luaL_checknumber(L, 9), b = (float)luaL_checknumber(L, 10), a = (float)luaL_checknumber(L, 11);
+		for (int i = 0; i < 4; i++) { colors[i*4+0]=r; colors[i*4+1]=g; colors[i*4+2]=b; colors[i*4+3]=a; }
 	}
-	glColorPointer(4, GL_FLOAT, 0, colors);
-
-	tglBindTexture(GL_TEXTURE_2D, *t);
-	GLfloat texw = (GLfloat)w/rw;
-	GLfloat texh = (GLfloat)h/rh;
-
-	GLfloat texcoords[2*4] = {
-		0, 0,
-		0, texh,
-		texw, texh,
-		texw, 0,
-	};
-
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	GLfloat vertices[2*4] = {
-		x, y,
-		x, y + h,
-		x + w, y + h,
-		x + w, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-	glDrawArrays(GL_QUADS, 0, 4);
+	rhi_bind_texture(0, *t, false);
+	float texw = (float)w / (float)rw, texh = (float)h / (float)rh;
+	float texcoords[2*4] = { 0, 0, 0, texh, texw, texh, texw, 0 };
+	float vertices[2*4] = { (float)x, (float)y, (float)x, (float)(y + h), (float)(x + w), (float)(y + h), (float)(x + w), (float)y };
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 	return 0;
 }
 
 static int sdl_texture_toscreen_precise(lua_State *L)
 {
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 1);
-	int x = luaL_checknumber(L, 2);
-	int y = luaL_checknumber(L, 3);
-	int w = luaL_checknumber(L, 4);
-	int h = luaL_checknumber(L, 5);
-	GLfloat x1 = luaL_checknumber(L, 6);
-	GLfloat x2 = luaL_checknumber(L, 7);
-	GLfloat y1 = luaL_checknumber(L, 8);
-	GLfloat y2 = luaL_checknumber(L, 9);
-	GLfloat colors[4*4] = {
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-	};
-	if (lua_isnumber(L, 10))
-	{
-		float r = luaL_checknumber(L, 10);
-		float g = luaL_checknumber(L, 11);
-		float b = luaL_checknumber(L, 12);
-		float a = luaL_checknumber(L, 13);
-		int i;
-		for (i = 0; i < 4; i++) {
-			colors[(4*i)+0] = r;
-			colors[(4*i)+1] = g;
-			colors[(4*i)+2] = b;
-			colors[(4*i)+3] = a;
-		}
+	RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 1);
+	int x = (int)luaL_checknumber(L, 2);
+	int y = (int)luaL_checknumber(L, 3);
+	int w = (int)luaL_checknumber(L, 4);
+	int h = (int)luaL_checknumber(L, 5);
+	float x1 = (float)luaL_checknumber(L, 6);
+	float x2 = (float)luaL_checknumber(L, 7);
+	float y1 = (float)luaL_checknumber(L, 8);
+	float y2 = (float)luaL_checknumber(L, 9);
+	float colors[4*4] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+	if (lua_isnumber(L, 10)) {
+		float r = (float)luaL_checknumber(L, 10), g = (float)luaL_checknumber(L, 11), b = (float)luaL_checknumber(L, 12), a = (float)luaL_checknumber(L, 13);
+		for (int i = 0; i < 4; i++) { colors[i*4+0]=r; colors[i*4+1]=g; colors[i*4+2]=b; colors[i*4+3]=a; }
 	}
-	glColorPointer(4, GL_FLOAT, 0, colors);
-
-	tglBindTexture(GL_TEXTURE_2D, *t);
-
-	GLfloat texcoords[2*4] = {
-		x1, y1,
-		x1, y2,
-		x2, y2,
-		x2, y1,
-	};
-
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	GLfloat vertices[2*4] = {
-		x, y,
-		x, y + h,
-		x + w, y + h,
-		x + w, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-	glDrawArrays(GL_QUADS, 0, 4);
+	rhi_bind_texture(0, *t, false);
+	float texcoords[2*4] = { x1, y1, x1, y2, x2, y2, x2, y1 };
+	float vertices[2*4] = { (float)x, (float)y, (float)x, (float)(y + h), (float)(x + w), (float)(y + h), (float)(x + w), (float)y };
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 	return 0;
 }
 
 static int gl_scale(lua_State *L)
 {
-	if (lua_isnumber(L, 1))
-	{
-		glPushMatrix();
-		glScalef(lua_tonumber(L, 1), lua_tonumber(L, 2), lua_tonumber(L, 3));
+	if (lua_isnumber(L, 1)) {
+		rhi_push_matrix();
+		rhi_scale((float)lua_tonumber(L, 1), (float)lua_tonumber(L, 2), (float)lua_tonumber(L, 3));
+	} else {
+		rhi_pop_matrix();
 	}
-	else
-		glPopMatrix();
 	return 0;
 }
 
 static int gl_translate(lua_State *L)
 {
-	glTranslatef(lua_tonumber(L, 1), lua_tonumber(L, 2), lua_tonumber(L, 3));
+	rhi_translate((float)lua_tonumber(L, 1), (float)lua_tonumber(L, 2), (float)lua_tonumber(L, 3));
 	return 0;
 }
 
 static int gl_rotate(lua_State *L)
 {
-	glRotatef(lua_tonumber(L, 1), lua_tonumber(L, 2), lua_tonumber(L, 3), lua_tonumber(L, 4));
+	rhi_rotate((float)lua_tonumber(L, 1), (float)lua_tonumber(L, 2), (float)lua_tonumber(L, 3), (float)lua_tonumber(L, 4));
 	return 0;
 }
 
 static int gl_push(lua_State *L)
 {
-	glPushMatrix();
+	(void)L;
+	rhi_push_matrix();
 	return 0;
 }
 
 static int gl_pop(lua_State *L)
 {
-	glPopMatrix();
+	(void)L;
+	rhi_pop_matrix();
 	return 0;
 }
 
 static int gl_identity(lua_State *L)
 {
-	glLoadIdentity();
+	(void)L;
+	rhi_load_identity();
 	return 0;
 }
 
 static int gl_matrix(lua_State *L)
 {
-	if (lua_toboolean(L, 1)) glPushMatrix();
-	else glPopMatrix();
+	if (lua_toboolean(L, 1)) rhi_push_matrix();
+	else rhi_pop_matrix();
 	return 0;
 }
 
 static int gl_depth_test(lua_State *L)
 {
-	if (lua_toboolean(L, 1)) glEnable(GL_DEPTH_TEST);
-	else glDisable(GL_DEPTH_TEST);
+	rhi_set_depth_test(lua_toboolean(L, 1) ? true : false);
 	return 0;
 }
 
 static int gl_scissor(lua_State *L)
 {
 	if (lua_toboolean(L, 1)) {
-		glEnable(GL_SCISSOR_TEST);
-		float x = luaL_checknumber(L, 2);
-		float y = luaL_checknumber(L, 3);
-		float w = luaL_checknumber(L, 4);
-		float h = luaL_checknumber(L, 5);
+		float x = (float)luaL_checknumber(L, 2);
+		float y = (float)luaL_checknumber(L, 3);
+		float w = (float)luaL_checknumber(L, 4);
+		float h = (float)luaL_checknumber(L, 5);
 		y = g_drawable_h / screen_zoom - y - h;
-		glScissor(x, y, w, h);
-	} else glDisable(GL_SCISSOR_TEST);
+		rhi_set_scissor(true, (int)x, (int)y, (int)w, (int)h);
+	} else {
+		rhi_set_scissor(false, 0, 0, 0, 0);
+	}
 	return 0;
 }
 
 static int gl_color(lua_State *L)
 {
-	tglColor4f(luaL_checknumber(L, 1), luaL_checknumber(L, 2), luaL_checknumber(L, 3), luaL_checknumber(L, 4));
+	rhi_set_color((float)luaL_checknumber(L, 1), (float)luaL_checknumber(L, 2), (float)luaL_checknumber(L, 3), (float)luaL_checknumber(L, 4));
 	return 0;
 }
 
 static int sdl_texture_bind(lua_State *L)
 {
-	GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 1);
-	int i = luaL_checknumber(L, 2);
-	bool is3d = lua_toboolean(L, 3);
-
-	if (i > 0)
-	{
-		if (multitexture_active && shaders_active)
-		{
-			tglActiveTexture(GL_TEXTURE0+i);
-			tglBindTexture(is3d ? GL_TEXTURE_3D : GL_TEXTURE_2D, *t);
-			tglActiveTexture(GL_TEXTURE0);
-		}
-	}
-	else
-	{
-		tglBindTexture(is3d ? GL_TEXTURE_3D : GL_TEXTURE_2D, *t);
-	}
-
+	RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 1);
+	int i = (int)luaL_checknumber(L, 2);
+	bool is3d = lua_toboolean(L, 3) ? true : false;
+	if (i > 0 && !(multitexture_active && shaders_active)) return 0;
+	rhi_bind_texture(i, *t, is3d);
 	return 0;
 }
 
@@ -2407,8 +2165,8 @@ static bool _CheckGL_Error(const char* GLcall, const char* file, const int line)
     GLenum errCode;
     if((errCode = glGetError())!=GL_NO_ERROR)
     {
-		printf("OPENGL ERROR #%i: (%s) in file %s on line %i\n",errCode,gluErrorString(errCode), file, line);
-        printf("OPENGL Call: %s\n",GLcall);
+		printf("OPENGL ERROR #%i in file %s on line %i\n", errCode, file, line);
+        printf("OPENGL Call: %s\n", GLcall);
         return FALSE;
     }
     return TRUE;
@@ -2681,33 +2439,24 @@ static int sdl_set_mouse_cursor_drag(lua_State *L)
  **************************************************************/
 static int gl_new_quadratic(lua_State *L)
 {
-	GLUquadricObj **quadratic = (GLUquadricObj**)lua_newuserdata(L, sizeof(GLUquadricObj*));
+	void **q = (void **)lua_newuserdata(L, sizeof(void *));
 	auxiliar_setclass(L, "gl{quadratic}", -1);
-
-	*quadratic = gluNewQuadric( );
-	gluQuadricNormals(*quadratic, GLU_SMOOTH);
-	gluQuadricTexture(*quadratic, GL_TRUE);
-
+	*q = NULL;
 	return 1;
 }
 
 static int gl_free_quadratic(lua_State *L)
 {
-	GLUquadricObj **quadratic = (GLUquadricObj**)auxiliar_checkclass(L, "gl{quadratic}", 1);
-
-	gluDeleteQuadric(*quadratic);
-
+	(void)auxiliar_checkclass(L, "gl{quadratic}", 1);
 	lua_pushnumber(L, 1);
 	return 1;
 }
 
 static int gl_quadratic_sphere(lua_State *L)
 {
-	GLUquadricObj **quadratic = (GLUquadricObj**)auxiliar_checkclass(L, "gl{quadratic}", 1);
-	float rad = luaL_checknumber(L, 2);
-
-	gluSphere(*quadratic, rad, 64, 64);
-
+	(void)auxiliar_checkclass(L, "gl{quadratic}", 1);
+	float rad = (float)luaL_checknumber(L, 2);
+	rhi_draw_sphere(rad, 64, 64);
 	return 0;
 }
 
@@ -2724,116 +2473,84 @@ static int gl_new_fbo(lua_State *L)
 {
 	if (!fbo_active) return 0;
 
-	int w = luaL_checknumber(L, 1);
-	int h = luaL_checknumber(L, 2);
+	int w = (int)luaL_checknumber(L, 1);
+	int h = (int)luaL_checknumber(L, 2);
 	int nbt = 1;
-	if (lua_isnumber(L, 3)) nbt = luaL_checknumber(L, 3);
+	if (lua_isnumber(L, 3)) nbt = (int)luaL_checknumber(L, 3);
+	if (nbt < 1 || nbt > 4) nbt = 1;
 
-	lua_fbo *fbo = (lua_fbo*)lua_newuserdata(L, sizeof(lua_fbo));
+	lua_fbo *fbo = (lua_fbo *)lua_newuserdata(L, sizeof(lua_fbo));
 	auxiliar_setclass(L, "gl{fbo}", -1);
 	fbo->w = w;
 	fbo->h = h;
 	fbo->nbt = nbt;
+	fbo->textures = (GLuint *)calloc((size_t)nbt, sizeof(GLuint));
+	fbo->buffers = NULL;
 
-	fbo->textures = calloc(nbt, sizeof(GLuint));
-	fbo->buffers = calloc(nbt, sizeof(GLenum));
-
-	glGenFramebuffersEXT(1, &(fbo->fbo));
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo->fbo);
-
-	// Now setup a texture to render to
-	int i;
-	glGenTextures(nbt, fbo->textures);
-	for (i = 0; i < nbt; i++) {
-		tfglBindTexture(GL_TEXTURE_2D, fbo->textures[i]);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,  w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, fbo->textures[i], 0);
-		fbo->buffers[i] = GL_COLOR_ATTACHMENT0 + i;
+	RhiTex rtex[4] = {0, 0, 0, 0};
+	fbo->fbo = rhi_fbo_create(w, h, nbt, rtex);
+	if (!fbo->fbo) {
+		free(fbo->textures);
+		fbo->textures = NULL;
+		return 0;
 	}
-
-	GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
-	if(status != GL_FRAMEBUFFER_COMPLETE_EXT) return 0;
-
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
-
+	for (int i = 0; i < nbt; i++) fbo->textures[i] = rtex[i];
 	return 1;
 }
 
 static int gl_free_fbo(lua_State *L)
 {
-	lua_fbo *fbo = (lua_fbo*)auxiliar_checkclass(L, "gl{fbo}", 1);
-
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo->fbo);
-	int i;
-	for (i = 0; i < fbo->nbt; i++) glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, 0, 0);
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
-
-	glDeleteTextures(fbo->nbt, fbo->textures);
-	glDeleteFramebuffersEXT(1, &(fbo->fbo));
-
-	free(fbo->textures);
-	free(fbo->buffers);
-
+	lua_fbo *fbo = (lua_fbo *)auxiliar_checkclass(L, "gl{fbo}", 1);
+	rhi_fbo_destroy((RhiFbo)fbo->fbo);
+	fbo->fbo = 0;
+	if (fbo->textures) {
+		for (int i = 0; i < fbo->nbt; i++) rhi_tex_destroy((RhiTex)fbo->textures[i]);
+		free(fbo->textures);
+		fbo->textures = NULL;
+	}
+	if (fbo->buffers) {
+		free(fbo->buffers);
+		fbo->buffers = NULL;
+	}
 	lua_pushnumber(L, 1);
 	return 1;
 }
 
 static int gl_fbo_use(lua_State *L)
 {
-	lua_fbo *fbo = (lua_fbo*)auxiliar_checkclass(L, "gl{fbo}", 1);
-	bool active = lua_toboolean(L, 2);
+	lua_fbo *fbo = (lua_fbo *)auxiliar_checkclass(L, "gl{fbo}", 1);
+	bool active = lua_toboolean(L, 2) ? true : false;
 	float r = 0, g = 0, b = 0, a = 1;
-
-	if (lua_isnumber(L, 3))
-	{
-		r = luaL_checknumber(L, 3);
-		g = luaL_checknumber(L, 4);
-		b = luaL_checknumber(L, 5);
-		a = luaL_checknumber(L, 6);
+	if (lua_isnumber(L, 3)) {
+		r = (float)luaL_checknumber(L, 3);
+		g = (float)luaL_checknumber(L, 4);
+		b = (float)luaL_checknumber(L, 5);
+		a = (float)luaL_checknumber(L, 6);
 	}
 
-	if (active)
-	{
-		tglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo->fbo);
-		if (fbo->nbt > 1) glDrawBuffers(fbo->nbt, fbo->buffers);
-
-		// Set the viewport and save the old one
-		glPushAttrib(GL_VIEWPORT_BIT);
-
-		glViewport(0, 0, fbo->w, fbo->h);
-		glMatrixMode(GL_PROJECTION);
-		glPushMatrix();
-		glLoadIdentity();
-		glOrtho(0, fbo->w, fbo->h, 0, -1001, 1001);
-		glMatrixMode(GL_MODELVIEW);
-
-		// Reset The View
-		glLoadIdentity();
-
-		tglClearColor(r, g, b, a);
-		glClear(GL_COLOR_BUFFER_BIT);
-	}
-	else
-	{
-		glMatrixMode(GL_PROJECTION);
-		glPopMatrix();
-		glMatrixMode(GL_MODELVIEW);
-
-		// Restore viewport
-		glPopAttrib();
-
-		// Unbind texture from FBO and then unbind FBO
-		if (!lua_isuserdata(L, 3)) { tglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0); }
-		else
-		{
-			lua_fbo *pfbo = (lua_fbo*)auxiliar_checkclass(L, "gl{fbo}", 3);
-			tglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, pfbo->fbo);
+	if (active) {
+		rhi_fbo_bind((RhiFbo)fbo->fbo);
+		rhi_push_viewport();
+		rhi_set_viewport(0, 0, fbo->w, fbo->h);
+		rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+		rhi_push_matrix();
+		rhi_load_identity();
+		rhi_ortho(0, fbo->w, fbo->h, 0, -1001, 1001);
+		rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+		rhi_load_identity();
+		rhi_set_clear_color(r, g, b, a);
+		rhi_clear(true, false);
+	} else {
+		rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+		rhi_pop_matrix();
+		rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+		rhi_pop_viewport();
+		if (!lua_isuserdata(L, 3)) {
+			rhi_fbo_bind(0);
+		} else {
+			lua_fbo *pfbo = (lua_fbo *)auxiliar_checkclass(L, "gl{fbo}", 3);
+			rhi_fbo_bind((RhiFbo)pfbo->fbo);
 		}
-
-
 	}
 	return 0;
 }
@@ -2861,45 +2578,20 @@ static int gl_fbo_toscreen(lua_State *L)
 		useShader(s, fbo->w, fbo->h, w, h, 0, 0, 1, 1, r, g, b, a);
 	}
 
-	if (!allowblend) glDisable(GL_BLEND);
+	if (!allowblend) rhi_set_blend(RHI_BLEND_NONE);
 
-	if (fbo->nbt > 1) {
-		int i;
-		for (i = fbo->nbt - 1; i >= 1; i--) {
-			tglActiveTexture(GL_TEXTURE0 + i);
-			tglBindTexture(GL_TEXTURE_2D, fbo->textures[i]);
-		}
-		tglActiveTexture(GL_TEXTURE0);
+	for (int i = fbo->nbt - 1; i >= 1; i--) {
+		rhi_bind_texture(i, (RhiTex)fbo->textures[i], false);
 	}
-	tglBindTexture(GL_TEXTURE_2D, fbo->textures[0]);
+	rhi_bind_texture(0, (RhiTex)fbo->textures[0], false);
 
-	GLfloat colors[4*4] = {
-		r, g, b, a,
-		r, g, b, a,
-		r, g, b, a,
-		r, g, b, a,
-	};
-	glColorPointer(4, GL_FLOAT, 0, colors);
+	float colors[4*4] = { r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a };
+	float texcoords[2*4] = { 0, 1, 0, 0, 1, 0, 1, 1 };
+	float vertices[2*4] = { (float)x, (float)y, (float)x, (float)(y + h), (float)(x + w), (float)(y + h), (float)(x + w), (float)y };
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 
-	GLfloat texcoords[2*4] = {
-		0, 1,
-		0, 0,
-		1, 0,
-		1, 1,
-	};
-
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	GLfloat vertices[2*4] = {
-		x, y,
-		x, y + h,
-		x + w, y + h,
-		x + w, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-	glDrawArrays(GL_QUADS, 0, 4);
-
-	if (lua_isuserdata(L, 6)) tglUseProgramObject(0);
-	if (!allowblend) glEnable(GL_BLEND);
+	if (lua_isuserdata(L, 6)) rhi_use_program(0);
+	if (!allowblend) rhi_set_blend(RHI_BLEND_ALPHA);
 	return 0;
 }
 
@@ -2916,53 +2608,32 @@ static int gl_fbo_posteffects(lua_State *L)
 	int w = luaL_checknumber(L, 6);
 	int h = luaL_checknumber(L, 7);
 
-	glDisable(GL_BLEND);
+	rhi_set_blend(RHI_BLEND_NONE);
 
-	GLfloat colors[4*4] = {
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-	};
-	glColorPointer(4, GL_FLOAT, 0, colors);
+	float colors[4*4] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+	float texcoords[2*4] = { 0,1, 0,0, 1,0, 1,1 };
+	float vertices[2*4] = { 0,0, 0,(float)h, (float)w,(float)h, (float)w,0 };
 
-	GLfloat texcoords[2*4] = {
-		0, 1,
-		0, 0,
-		1, 0,
-		1, 1,
-	};
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
+	rhi_push_viewport();
+	rhi_set_viewport(0, 0, fbo->w, fbo->h);
+	rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+	rhi_push_matrix();
+	rhi_load_identity();
+	rhi_ortho(0, fbo->w, fbo->h, 0, -1001, 1001);
+	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+	rhi_load_identity();
 
-	GLfloat vertices[2*4] = {
-		0, 0,
-		0, h,
-		w, h,
-		w, 0,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-
-	// Set the viewport and save the old one
-	glPushAttrib(GL_VIEWPORT_BIT);
-	glViewport(0, 0, fbo->w, fbo->h);
-	glMatrixMode(GL_PROJECTION);
-	glPushMatrix();
-	glLoadIdentity();
-	glOrtho(0, fbo->w, fbo->h, 0, -1001, 1001);
-	glMatrixMode(GL_MODELVIEW);
-	glLoadIdentity();
-
-	tglClearColor(0, 0, 0, 1);
+	rhi_set_clear_color(0, 0, 0, 1);
 
 	int shad_idx = 8;
 	while (lua_isuserdata(L, shad_idx) && lua_isuserdata(L, shad_idx+1)) {
 		shader_type *s = (shader_type*)lua_touserdata(L, shad_idx);
 		useShader(s, fbo->w, fbo->h, w, h, 0, 0, 1, 1, 1, 1, 1, 1);
 
-		tglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, dstfbo->fbo);
-		glClear(GL_COLOR_BUFFER_BIT);
-		tglBindTexture(GL_TEXTURE_2D, srcfbo->textures[0]);
-		glDrawArrays(GL_QUADS, 0, 4);
+		rhi_fbo_bind((RhiFbo)dstfbo->fbo);
+		rhi_clear(true, false);
+		rhi_bind_texture(0, (RhiTex)srcfbo->textures[0], false);
+		rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 
 		shad_idx++;
 		tmpfbo = srcfbo;
@@ -2970,25 +2641,23 @@ static int gl_fbo_posteffects(lua_State *L)
 		dstfbo = tmpfbo;
 	}
 
-	// Bind final fbo (must have bee previously activated)
 	shader_type *s = (shader_type*)lua_touserdata(L, shad_idx);
 	useShader(s, fbo_final->w, fbo_final->h, w, h, 0, 0, 1, 1, 1, 1, 1, 1);
-	glMatrixMode(GL_PROJECTION);
-	glPopMatrix();
-	glMatrixMode(GL_MODELVIEW);
-	glPopAttrib();
-	tglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo_final->fbo);
-	glClear(GL_COLOR_BUFFER_BIT);
-	tglBindTexture(GL_TEXTURE_2D, srcfbo->textures[0]);
-	vertices[0] = x; vertices[1] = y;
-	vertices[2] = x; vertices[3] = y + h;
-	vertices[4] = x + w; vertices[5] = y + h;
-	vertices[6] = x + w; vertices[7] = y;
-	glDrawArrays(GL_QUADS, 0, 4);
+	rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+	rhi_pop_matrix();
+	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+	rhi_pop_viewport();
+	rhi_fbo_bind((RhiFbo)fbo_final->fbo);
+	rhi_clear(true, false);
+	rhi_bind_texture(0, (RhiTex)srcfbo->textures[0], false);
+	vertices[0] = (float)x; vertices[1] = (float)y;
+	vertices[2] = (float)x; vertices[3] = (float)(y + h);
+	vertices[4] = (float)(x + w); vertices[5] = (float)(y + h);
+	vertices[6] = (float)(x + w); vertices[7] = (float)y;
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 
-	tglUseProgramObject(0);
-
-	glEnable(GL_BLEND);
+	rhi_use_program(0);
+	rhi_set_blend(RHI_BLEND_ALPHA);
 	return 0;
 }
 
@@ -3199,8 +2868,7 @@ static int sdl_get_png_screenshot(lua_State *L)
 		return 0;
 	}
 
-	glPixelStorei(GL_PACK_ALIGNMENT, 1);
-	glReadPixels(x, y, width, height, GL_RGB, GL_UNSIGNED_BYTE, (GLvoid *)image);
+	rhi_read_screen_rgb((int)x, (int)y, (int)width, (int)height, image);
 	screenshot_apply_gamma(image, width, height);
 
 	for (i = 0; i < height; i++)
@@ -3287,9 +2955,7 @@ static int gl_fbo_to_png(lua_State *L)
 		return 0;
 	}
 
-	tglBindTexture(GL_TEXTURE_2D, fbo->textures[0]);
-	glPixelStorei(GL_PACK_ALIGNMENT, 1);
-	glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_UNSIGNED_BYTE, (GLvoid *)image);
+	rhi_tex_read_pixels((RhiTex)fbo->textures[0], RHI_TEX_FMT_RGB8, image);
 
 	for (i = 0; i < height; i++)
 	{
@@ -3508,8 +3174,8 @@ static int gl_vertex_toscreen(lua_State *L) {
 }
 
 static int gl_counts_draws(lua_State *L) {
-	lua_pushnumber(L, nb_draws);
-	nb_draws = 0;
+	lua_pushnumber(L, rhi_nb_draws);
+	rhi_nb_draws = 0;
 	return 1;
 }
 

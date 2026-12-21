@@ -31,6 +31,7 @@
 #include "luasocket/mime.h"
 #include "SFMT.h"
 
+#include "rhi/rhi.h"
 #include "types.h"
 #include "script.h"
 #include "physfs.h"
@@ -42,12 +43,34 @@
 #include "serial.h"
 #include "profile.h"
 #include "te4_profiler.h"
+#include <png.h>
 #include "main.h"
 #include "te4web.h"
 #include "lua_externs.h"
 #include "runner/core.h"
 #ifdef SELFEXE_WINDOWS
 #include <windows.h>
+#include <io.h>
+static LONG WINAPI te4_unhandled_exception_filter(EXCEPTION_POINTERS *ep)
+{
+	if (ep && ep->ExceptionRecord) {
+		void *addr = ep->ExceptionRecord->ExceptionAddress;
+		char mod_path[MAX_PATH] = "unknown";
+		uintptr_t mod_offset = (uintptr_t)addr;
+		HMODULE hmod = NULL;
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                       (LPCSTR)addr, &hmod) && hmod) {
+			GetModuleFileNameA(hmod, mod_path, sizeof(mod_path));
+			mod_offset = (uintptr_t)addr - (uintptr_t)hmod;
+		}
+		printf("[CRASH] Unhandled exception 0x%08lx at 0x%p (%s+0x%lx)\n",
+		       (unsigned long)ep->ExceptionRecord->ExceptionCode,
+		       addr, mod_path, (unsigned long)mod_offset);
+	}
+	fflush(stdout);
+	_commit(_fileno(stdout));
+	return EXCEPTION_CONTINUE_SEARCH;
+}
 #endif
 
 #define WIDTH 800
@@ -99,11 +122,46 @@ int g_win_h = HEIGHT;
 int g_drawable_w = WIDTH;
 int g_drawable_h = HEIGHT;
 bool g_vsync = FALSE;
+static bool g_vk_validation = FALSE;
+static RhiBackendType g_req_backend = RHI_BACKEND_AUTO;
+static const char *g_dump_frame_path = NULL;
+static int g_dump_frame_counter = 0;
+static bool g_dump_frame_done = FALSE;
+
+static void te4_dump_screen_png(const char *path, int w, int h) {
+	if (!path || w <= 0 || h <= 0) return;
+	unsigned char *rgb = (unsigned char *)malloc((size_t)w * (size_t)h * 3);
+	if (!rgb) return;
+	rhi_read_screen_rgb(0, 0, w, h, rgb);
+	FILE *fp = fopen(path, "wb");
+	if (!fp) { free(rgb); return; }
+	png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+	png_infop info_ptr = png_ptr ? png_create_info_struct(png_ptr) : NULL;
+	if (!png_ptr || !info_ptr || setjmp(png_jmpbuf(png_ptr))) {
+		if (png_ptr) png_destroy_write_struct(&png_ptr, &info_ptr);
+		fclose(fp); free(rgb); return;
+	}
+	png_init_io(png_ptr, fp);
+	png_set_IHDR(png_ptr, info_ptr, (png_uint_32)w, (png_uint_32)h, 8, PNG_COLOR_TYPE_RGB,
+	             PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+	png_bytep *rows = (png_bytep *)malloc((size_t)h * sizeof(png_bytep));
+	for (int y = 0; y < h; y++) {
+		rows[y] = (png_bytep)(rgb + (size_t)(h - 1 - y) * (size_t)w * 3);
+	}
+	png_set_rows(png_ptr, info_ptr, rows);
+	png_write_png(png_ptr, info_ptr, PNG_TRANSFORM_IDENTITY, NULL);
+	png_destroy_write_struct(&png_ptr, &info_ptr);
+	free(rows);
+	fclose(fp);
+	free(rgb);
+	printf("[DUMP_FRAME] Saved %dx%d PNG to %s (backend=%s)\n", w, h, path, rhi_get_backend_name());
+	fflush(stdout);
+}
 static bool g_minimized = FALSE;
 static bool g_focused = TRUE;
 SDL_Window *window = NULL;
 SDL_Surface *windowIconSurface = NULL;
-SDL_GLContext maincontext; /* Our opengl context handle */
+SDL_GLContext maincontext = NULL; /* Unused when RHI manages context */
 SDL_Joystick* gamepad = NULL;
 SDL_GameController* gamecontroller = NULL;
 bool is_fullscreen = FALSE;
@@ -706,36 +764,30 @@ void call_draw(int nb_keyframes)
 	/* Mouse pointer */
 	if (mouse_drag_tex)
 	{
-		GLfloat texcoords[2*4] = {
+		float texcoords[2*4] = {
 			0, 0,
 			0, 1,
 			1, 1,
 			1, 0,
 		};
-		GLfloat colors[4*4] = {
-			1, 1, 1, 0.6,
-			1, 1, 1, 0.6,
-			1, 1, 1, 0.6,
-			1, 1, 1, 0.6,
+		float colors[4*4] = {
+			1, 1, 1, 0.6f,
+			1, 1, 1, 0.6f,
+			1, 1, 1, 0.6f,
+			1, 1, 1, 0.6f,
 		};
-
-		glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-		glColorPointer(4, GL_FLOAT, 0, colors);
-
 		int x = mousex;
 		int y = mousey;
 		int w = mouse_drag_w / 2;
 		int h = mouse_drag_h / 2;
-		tglBindTexture(GL_TEXTURE_2D, mouse_drag_tex);
-
-		GLfloat vertices[2*4] = {
-			x - w, y - h,
-			x - w, y + h,
-			x + w, y + h,
-			x + w, y - h,
+		rhi_bind_texture(0, (RhiTex)mouse_drag_tex, false);
+		float vertices[2*4] = {
+			(float)(x - w), (float)(y - h),
+			(float)(x - w), (float)(y + h),
+			(float)(x + w), (float)(y + h),
+			(float)(x + w), (float)(y - h),
 		};
-		glVertexPointer(2, GL_FLOAT, 0, vertices);
-		glDrawArrays(GL_QUADS, 0, 4);
+		rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 	}
 }
 
@@ -769,8 +821,9 @@ void on_redraw()
 		if (dt > max_dt) dt = max_dt;
 	}
 
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-	glLoadIdentity();
+	rhi_begin_frame();
+	rhi_clear(true, true);
+	rhi_load_identity();
 
 	nb_keyframes_acc += dt * 30.0f;
 	int step_kf = (int)floorf(nb_keyframes_acc);
@@ -783,9 +836,17 @@ void on_redraw()
 	{
 	case redraw_type_user_screenshot:
 	case redraw_type_savefile_screenshot:
+		rhi_end_frame(false);
 		break;
 	default:
-		SDL_GL_SwapWindow(window);
+		if (g_dump_frame_path && !g_dump_frame_done && current_game != LUA_NOREF && !is_waiting()) {
+			g_dump_frame_counter++;
+			if (g_dump_frame_counter >= 45) {
+				g_dump_frame_done = TRUE;
+				te4_dump_screen_png(g_dump_frame_path, g_drawable_w, g_drawable_h);
+			}
+		}
+		rhi_end_frame(true);
 		break;
 	}
 
@@ -972,69 +1033,27 @@ void setupDisplayTimer(int fps)
 }
 
 
-/* general OpenGL initialization function */
 int initGL()
 {
-	/* Set the background black */
-	tglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
-
-	/* Depth buffer setup */
-	glClearDepth( 1.0f );
-
-	/* The Type Of Depth Test To Do */
-	glDepthFunc(GL_LEQUAL);
-
-	glEnable(GL_BLEND);
-	glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-
-	glEnableClientState(GL_VERTEX_ARRAY);
-	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-	glEnableClientState(GL_COLOR_ARRAY);
-
-	return( TRUE );
+	rhi_set_clear_color(0.0f, 0.0f, 0.0f, 1.0f);
+	rhi_set_blend(RHI_BLEND_ALPHA);
+	return TRUE;
 }
 
 int resizeWindow(int width, int height)
 {
-	/* Height / width ration */
-	GLfloat ratio;
-
-	SDL_GL_SetAttribute( SDL_GL_DOUBLEBUFFER, 1 );
 	initGL();
-
-	/* Protect against a divide by zero */
-	if ( height == 0 )
-		height = 1;
-
-	ratio = ( GLfloat )width / ( GLfloat )height;
-
-//	tglActiveTexture(GL_TEXTURE0);
-	glEnable(GL_TEXTURE_2D);
-
-	/* Setup our viewport. */
-	glViewport( 0, 0, ( GLsizei )width, ( GLsizei )height );
-
-	/* change to the projection matrix and set our viewing volume. */
-	glMatrixMode(GL_PROJECTION);
-	glLoadIdentity();
-
-	/* Set our perspective */
-	//gluPerspective( 45.0f, ratio, 0.1f, 100.0f );
-	glOrtho(0, width / screen_zoom, height / screen_zoom, 0, -1001, 1001);
-
-	/* Make sure we're chaning the model view and not the projection */
-	glMatrixMode( GL_MODELVIEW );
-
-	/* Reset The View */
-	glLoadIdentity( );
-
-//TSDL2	SDL_SetGamma(gamma_correction, gamma_correction, gamma_correction);
-
-	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
-	printf("OpenGL max texture size: %d\n", max_texture_size);
-
-
-	return( TRUE );
+	if (height == 0) height = 1;
+	rhi_resize(width, height);
+	rhi_set_viewport(0, 0, width, height);
+	rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+	rhi_load_identity();
+	rhi_ortho(0, width / screen_zoom, height / screen_zoom, 0, -1001, 1001);
+	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+	rhi_load_identity();
+	max_texture_size = rhi_get_max_texture_size();
+	printf("RHI max texture size: %d\n", max_texture_size);
+	return TRUE;
 }
 
 /* In-place borderless/fullscreen toggle never requires destroying the window or GPU context */
@@ -1106,24 +1125,43 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 
 	/* If there is no current window, we have to make one and initialize */
 	if (!window) {
-		window = SDL_CreateWindow("TE4",
-				(start_xpos == -1) ? SDL_WINDOWPOS_CENTERED : start_xpos,
-				(start_ypos == -1) ? SDL_WINDOWPOS_CENTERED : start_ypos, w, h,
-				SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI
+		Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI
 				| (!borderless && !fullscreen ? SDL_WINDOW_RESIZABLE : 0)
 				| (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
-				| (borderless ? SDL_WINDOW_BORDERLESS : 0)
-		);
+				| (borderless ? SDL_WINDOW_BORDERLESS : 0);
+		if (g_req_backend == RHI_BACKEND_VULKAN || g_req_backend == RHI_BACKEND_AUTO) {
+			win_flags |= SDL_WINDOW_VULKAN;
+		} else {
+			win_flags |= SDL_WINDOW_OPENGL;
+		}
+		window = SDL_CreateWindow("TE4",
+				(start_xpos == -1) ? SDL_WINDOWPOS_CENTERED : start_xpos,
+				(start_ypos == -1) ? SDL_WINDOWPOS_CENTERED : start_ypos, w, h, win_flags);
+		if (window == NULL && (win_flags & SDL_WINDOW_VULKAN)) {
+			win_flags = (win_flags & ~SDL_WINDOW_VULKAN) | SDL_WINDOW_OPENGL;
+			g_req_backend = RHI_BACKEND_OPENGL;
+			window = SDL_CreateWindow("TE4",
+					(start_xpos == -1) ? SDL_WINDOWPOS_CENTERED : start_xpos,
+					(start_ypos == -1) ? SDL_WINDOWPOS_CENTERED : start_ypos, w, h, win_flags);
+		}
 		if (window == NULL) {
 			printf("error opening screen: %s\n", SDL_GetError());
 			exit(1);
 		}
 		is_fullscreen = fullscreen;
 		is_borderless = borderless;
-		maincontext = SDL_GL_CreateContext(window);
-		SDL_GL_MakeCurrent(window, maincontext);
-		SDL_GL_SetSwapInterval(g_vsync ? 1 : 0);
-		glewInit();
+		if (!rhi_init(window, g_req_backend, g_vsync, g_vk_validation)) {
+			/* Fallback: recreate as GL window if VK window couldn't init GL context */
+			SDL_DestroyWindow(window);
+			win_flags = (win_flags & ~SDL_WINDOW_VULKAN) | SDL_WINDOW_OPENGL;
+			window = SDL_CreateWindow("TE4",
+					(start_xpos == -1) ? SDL_WINDOWPOS_CENTERED : start_xpos,
+					(start_ypos == -1) ? SDL_WINDOWPOS_CENTERED : start_ypos, w, h, win_flags);
+			if (!window || !rhi_init(window, RHI_BACKEND_OPENGL, g_vsync, false)) {
+				printf("Fatal: unable to initialize any RHI backend\n");
+				exit(1);
+			}
+		}
 
 		windowIconSurface = IMG_Load_RW(PHYSFSRWOPS_openRead(WINDOW_ICON_PATH), TRUE);
 		if (windowIconSurface) SDL_SetWindowIcon(window, windowIconSurface);
@@ -1157,7 +1195,12 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 	SDL_GetWindowSize(window, &aw, &ah);
 	g_win_w = aw;
 	g_win_h = ah;
-	SDL_GL_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+	if (rhi_get_backend() == RHI_BACKEND_OPENGL) {
+		SDL_GL_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+	} else {
+		g_drawable_w = aw;
+		g_drawable_h = ah;
+	}
 	if (g_drawable_w <= 0 || g_drawable_h <= 0) {
 		g_drawable_w = aw;
 		g_drawable_h = ah;
@@ -1167,7 +1210,6 @@ void do_resize(int w, int h, bool fullscreen, bool borderless, float zoom)
 		SDL_SetTextInputRect(&ime_rect);
 	}
 	printf("[DO RESIZE] Got: %dx%d (drawable %dx%d, fs=%d, borderless=%d)\n", aw, ah, g_drawable_w, g_drawable_h, is_fullscreen, is_borderless);
-	SDL_GL_MakeCurrent(window, maincontext);
 	resizeWindow(g_drawable_w, g_drawable_h);
 
 }
@@ -1468,6 +1510,14 @@ int main(int argc, char *argv[])
 		if (!strncmp(arg, "--logtofile", 11)) logtofile = TRUE;
 		if (!strncmp(arg, "--no-web", 8)) no_web = TRUE;
 		if (!strncmp(arg, "--vsync", 7)) g_vsync = TRUE;
+		if (!strncmp(arg, "--vk-validation", 15)) g_vk_validation = TRUE;
+		if (!strncmp(arg, "--dump-frame", 12) && i + 1 < argc) g_dump_frame_path = argv[++i];
+		if (!strncmp(arg, "--renderer", 10) && i + 1 < argc) {
+			const char *r = argv[++i];
+			if (!strcmp(r, "vulkan") || !strcmp(r, "vk")) g_req_backend = RHI_BACKEND_VULKAN;
+			else if (!strcmp(r, "opengl") || !strcmp(r, "gl")) g_req_backend = RHI_BACKEND_OPENGL;
+			else g_req_backend = RHI_BACKEND_AUTO;
+		}
 		if (!strncmp(arg, "--profile-boot", 14)) profile_boot = TRUE;
 	}
 	te4_prof_init(profile_boot ? 1 : 0);
@@ -1488,9 +1538,12 @@ int main(int argc, char *argv[])
 				if (os_autoflush) setvbuf(logfile, NULL, _IONBF, 2);
 				else setvbuf(logfile, NULL, _IOFBF, 64 * 1024);
 			}
+#ifdef SELFEXE_WINDOWS
+			SetUnhandledExceptionFilter(te4_unhandled_exception_filter);
+#endif
 		}
 	}
-	printf("[T-Engine4-Turbo] Optimized 1.7.6 engine build (zlib-ng + LuaJIT 2.1 + PhysFS shared-handle/LRU cache)\n");
+	printf("[T-Engine4-Turbo] Optimized 1.7.6 engine build (zlib-ng + LuaJIT 2.0.5+ + NPOT zero-copy RHI + PhysFS cache)\n");
 #ifdef SELFEXE_MACOSX
 	if (!is_zygote) {
 		const char *logname = "/tmp/te4_log.txt";
@@ -1589,18 +1642,16 @@ int main(int argc, char *argv[])
 		SDL_EnableScreenSaver();
 		SDL_StartTextInput();
 
-		// Get OpenGL capabilities
-		multitexture_active = GLEW_ARB_multitexture;
-		shaders_active = GLEW_ARB_shader_objects;
-		fbo_active = GLEW_EXT_framebuffer_object || GLEW_ARB_framebuffer_object;
-		if (!multitexture_active) shaders_active = FALSE;
-		if (!GLEW_VERSION_2_1 || safe_mode)
-		{
+		// Get RHI capabilities
+		multitexture_active = rhi_has_multitexture();
+		shaders_active = rhi_has_shaders();
+		fbo_active = rhi_has_fbo();
+		if (safe_mode) {
 			multitexture_active = FALSE;
 			shaders_active = FALSE;
 			fbo_active = FALSE;
+			printf("Safe mode activated\n");
 		}
-		if (safe_mode) printf("Safe mode activated\n");
 
 //	setupDisplayTimer(30);
 		init_blank_surface();
@@ -1636,7 +1687,11 @@ int main(int argc, char *argv[])
 				{
 				case SDL_WINDOWEVENT_SIZE_CHANGED:
 					SDL_GetWindowSize(window, &g_win_w, &g_win_h);
-					SDL_GL_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+					if (rhi_get_backend() == RHI_BACKEND_OPENGL) {
+						SDL_GL_GetDrawableSize(window, &g_drawable_w, &g_drawable_h);
+					} else {
+						g_drawable_w = g_win_w; g_drawable_h = g_win_h;
+					}
 					if (g_drawable_w <= 0 || g_drawable_h <= 0) { g_drawable_w = g_win_w; g_drawable_h = g_win_h; }
 					break;
 				case SDL_WINDOWEVENT_RESIZED:
@@ -1835,6 +1890,7 @@ int main(int argc, char *argv[])
 	if (desktop_gamma_set) SDL_SetWindowBrightness(window, desktop_gamma);
 //	SDL_Quit();
 	printf("SDL shutdown complete\n");
+	rhi_shutdown();
 	deinit_openal();
 	printf("OpenAL shutdown complete\n");
 	printf("Thanks for having fun!\n");

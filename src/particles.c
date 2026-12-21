@@ -33,6 +33,7 @@
 #include "SFMT.h"
 #include "tSDL.h"
 #include "main.h"
+#include "rhi/rhi.h"
 #include "useshader.h"
 #include "physfs.h"
 #include "physfsrwops.h"
@@ -429,45 +430,37 @@ static void particles_draw(particles_type *ps, float x, float y, float zoom)
 
 	SDL_mutexP(ps->lock);
 
-	if (ps->blend_mode == BLEND_SHINY) glBlendFunc(GL_SRC_ALPHA,GL_ONE);
-	else if (ps->blend_mode == BLEND_ADDITIVE) glBlendFunc(GL_ONE, GL_ONE);
-	else if (ps->blend_mode == BLEND_MIXED) glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	if (ps->blend_mode == BLEND_SHINY) rhi_set_blend(RHI_BLEND_SHINY);
+	else if (ps->blend_mode == BLEND_ADDITIVE) rhi_set_blend(RHI_BLEND_ADDITIVE);
+	else if (ps->blend_mode == BLEND_MIXED) rhi_set_blend(RHI_BLEND_MIXED);
 
-	if (multitexture_active) tglActiveTexture(GL_TEXTURE0);
-	tglBindTexture(GL_TEXTURE_2D, ps->texture);
+	rhi_bind_texture(0, (RhiTex)ps->texture, false);
 	if (multitexture_active && main_fbo) {
-		tglActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D, main_fbo->textures[0]);
+		rhi_bind_texture(1, (RhiTex)main_fbo->textures[0], false);
 	}
-	glTexCoordPointer(2, GL_SHORT, 0, texcoords);
-	glColorPointer(4, GL_FLOAT, 0, colors);
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
 
-	glTranslatef(x, y, 0);
-	glPushMatrix();
-	glScalef(ps->zoom * zoom, ps->zoom * zoom, ps->zoom * zoom);
-	glRotatef(ps->rotate, 0, 0, 1);
+	rhi_translate(x, y, 0);
+	rhi_push_matrix();
+	rhi_scale(ps->zoom * zoom, ps->zoom * zoom, ps->zoom * zoom);
+	rhi_rotate(ps->rotate, 0, 0, 1);
 
 	if (ps->shader) useShader(ps->shader, 1, 1, main_fbo ? main_fbo->w : 1, main_fbo ? main_fbo->h : 1, 0, 0, 1, 1, 1, 1, 1, 1);
 
 	int remaining = ps->batch_nb;
 	while (remaining >= PARTICLES_PER_ARRAY)
 	{
-		glDrawArrays(GL_QUADS, remaining - PARTICLES_PER_ARRAY, PARTICLES_PER_ARRAY);
+		int start = remaining - PARTICLES_PER_ARRAY;
+		rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices + start * 2, NULL, texcoords + start * 2, colors + start * 4, PARTICLES_PER_ARRAY);
 		remaining -= PARTICLES_PER_ARRAY;
 	}
-	if (remaining) glDrawArrays(GL_QUADS, 0, remaining);
+	if (remaining) rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, NULL, texcoords, colors, remaining);
 
-	if (ps->shader) tglUseProgramObject(0);
+	if (ps->shader) rhi_use_program(0);
 
-	glPopMatrix();
-	glTranslatef(-x, -y, 0);
+	rhi_pop_matrix();
+	rhi_translate(-x, -y, 0);
 
-	if (ps->blend_mode) glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-
-	if (multitexture_active && main_fbo) {
-		tglActiveTexture(GL_TEXTURE0);
-	}
+	if (ps->blend_mode) rhi_set_blend(RHI_BLEND_ALPHA);
 
 	SDL_mutexV(ps->lock);
 }

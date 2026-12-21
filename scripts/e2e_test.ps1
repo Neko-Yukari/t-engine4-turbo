@@ -14,7 +14,9 @@ param(
     [string]$OutDir = "C:\Users\81004\.gemini\antigravity-cli\brain\254ec6af-f09c-4c6b-bd37-4345e8797de0\scratch\e2e_out",
     [switch]$NoSteam,
     [switch]$ProfileBoot,
-    [string[]]$ExtraArgs = @()
+    [string]$DirectLoadSave = "",
+    [string[]]$ExtraArgs = @(),
+    [string]$ExtraArgsStr = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,6 +38,7 @@ public class WinInput {
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -118,19 +121,32 @@ public class WinInput {
 
     public static bool CaptureWindow(IntPtr hWnd, string path) {
         try {
+            if (hWnd == IntPtr.Zero) { Console.WriteLine("[CaptureWindow] Zero hWnd for " + path); return false; }
             RECT r;
-            if (!GetWindowRect(hWnd, out r)) return false;
+            if (!GetWindowRect(hWnd, out r)) { Console.WriteLine("[CaptureWindow] GetWindowRect failed for " + path); return false; }
             int w = r.Right - r.Left;
             int h = r.Bottom - r.Top;
-            if (w <= 0 || h <= 0) return false;
+            if (w <= 0 || h <= 0) { Console.WriteLine("[CaptureWindow] Invalid rect " + w + "x" + h); return false; }
             using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
                 using (var g = Graphics.FromImage(bmp)) {
-                    g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                    bool ok = false;
+                    try {
+                        g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                        ok = true;
+                    } catch (Exception ex) {
+                        Console.WriteLine("[CaptureWindow] CopyFromScreen failed (" + ex.Message + "), trying PrintWindow");
+                    }
+                    if (!ok) {
+                        IntPtr hdc = g.GetHdc();
+                        try { ok = PrintWindow(hWnd, hdc, 2); } finally { g.ReleaseHdc(hdc); }
+                    }
+                    if (!ok) return false;
                 }
                 bmp.Save(path, ImageFormat.Png);
                 return true;
             }
-        } catch {
+        } catch (Exception ex) {
+            Console.WriteLine("[CaptureWindow] Error: " + ex.Message);
             return false;
         }
     }
@@ -202,46 +218,61 @@ try {
     if ($ProfileBoot) {
         $launchArgs += "--profile-boot"
     }
-    if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
-        $launchArgs += $ExtraArgs
+    if ($DirectLoadSave -ne "") {
+        $launchArgs += "-Mtome"
+        $launchArgs += "-u$DirectLoadSave"
+    }
+    if ($ExtraArgsStr -ne "") {
+        $tokens = $ExtraArgsStr -split '\s+' | Where-Object { $_ -ne '' }
+        $launchArgs += $tokens
+    } elseif ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
+        if ($ExtraArgs.Count -eq 1 -and $ExtraArgs[0] -match ',') {
+            $launchArgs += ($ExtraArgs[0] -split ',' | Where-Object { $_ -ne '' })
+        } else {
+            $launchArgs += $ExtraArgs
+        }
     }
     $modeLabel = if ($NoSteam) { "NO-STEAM (isolated)" } else { "SteamAppId=259680" }
     Write-Host "[E2E] Launching $GameDir\$ExeName $($launchArgs -join ' ') ($modeLabel)..."
     $proc = Start-Process -FilePath (Join-Path $GameDir $ExeName) -ArgumentList $launchArgs -WorkingDirectory $GameDir -PassThru
 
-    # Step 1: Wait for Steam init & Boot Main Menu ready + animated battle ticking
-    $tBoot = Wait-LogPattern $proc $logPath "Wait finished, counted" 30
-    Write-Host "[E2E] PASS Step 1a: Boot Main Menu loaded in ${tBoot}s"
+    if ($DirectLoadSave -eq "") {
+        # Step 1: Wait for Steam init & Boot Main Menu ready + animated battle ticking
+        $tBoot = Wait-LogPattern $proc $logPath "Wait finished, counted" 30
+        Write-Host "[E2E] PASS Step 1a: Boot Main Menu loaded in ${tBoot}s"
 
-    $tBattle = Wait-LogPattern $proc $logPath "dumb_talented AI|Selecting waypoint" 15
-    Write-Host "[E2E] PASS Step 1b: Animated Main Menu battle ticking (table.sort FOV OK) in +${tBattle}s"
+        $tBattle = Wait-LogPattern $proc $logPath "dumb_talented AI|Selecting waypoint" 15
+        Write-Host "[E2E] PASS Step 1b: Animated Main Menu battle ticking (table.sort FOV OK) in +${tBattle}s"
 
-    # Allow Steam auth / online profile to settle
-    Start-Sleep -Milliseconds 1500
-    $hwnd = Focus-Game $proc
-    [WinInput]::CaptureWindow($hwnd, (Join-Path $OutDir "01_main_menu.png")) | Out-Null
+        # Allow Steam auth / online profile to settle
+        Start-Sleep -Milliseconds 1500
+        $hwnd = Focus-Game $proc
+        [WinInput]::CaptureWindow($hwnd, (Join-Path $OutDir "01_main_menu.png")) | Out-Null
 
-    # Step 2: Navigate Main Menu -> Load Game -> Select first save -> Play!
-    Write-Host "[E2E] Driving UI: Main Menu -> Load Game -> Play Save..."
-    Focus-Game $proc | Out-Null
-    [WinInput]::TapKey(0x28, 60, $true) # VK_DOWN (extended) -> Load Game
-    Start-Sleep -Milliseconds 400
-    [WinInput]::TapKey(0x0D, 60, $false) # VK_RETURN -> Open LoadGame dialog
-    Start-Sleep -Milliseconds 1200
+        # Step 2: Navigate Main Menu -> Load Game -> Select first save -> Play!
+        Write-Host "[E2E] Driving UI: Main Menu -> Load Game -> Play Save..."
+        Focus-Game $proc | Out-Null
+        [WinInput]::TapKey(0x28, 60, $true) # VK_DOWN (extended) -> Load Game
+        Start-Sleep -Milliseconds 400
+        [WinInput]::TapKey(0x0D, 60, $false) # VK_RETURN -> Open LoadGame dialog
+        Start-Sleep -Milliseconds 1200
 
-    $hwnd = Focus-Game $proc
-    [WinInput]::CaptureWindow($hwnd, (Join-Path $OutDir "02_load_dialog.png")) | Out-Null
+        $hwnd = Focus-Game $proc
+        [WinInput]::CaptureWindow($hwnd, (Join-Path $OutDir "02_load_dialog.png")) | Out-Null
 
-    # In LoadGame TreeList: item 1 is module header (Tales of Maj'Eyal), Down goes to first save
-    [WinInput]::TapKey(0x28, 60, $true) # VK_DOWN -> first save
-    Start-Sleep -Milliseconds 400
-    [WinInput]::TapKey(0x0D, 60, $false) # VK_RETURN -> select save
-    Start-Sleep -Milliseconds 400
-    [WinInput]::TapKey(0x0D, 60, $false) # VK_RETURN -> playSave() -> REBOOT into tome!
+        # In LoadGame TreeList: item 1 is module header (Tales of Maj'Eyal), Down goes to first save
+        [WinInput]::TapKey(0x28, 60, $true) # VK_DOWN -> first save
+        Start-Sleep -Milliseconds 400
+        [WinInput]::TapKey(0x0D, 60, $false) # VK_RETURN -> select save
+        Start-Sleep -Milliseconds 400
+        [WinInput]::TapKey(0x0D, 60, $false) # VK_RETURN -> playSave() -> REBOOT into tome!
 
-    # Step 3: Wait for reboot into tome module AND save load completion
-    $tReboot = Wait-LogPattern $proc $logPath "Reboot using\s+te4\s+1\.7\.6\s+tome" 20
-    Write-Host "[E2E] PASS Step 2: Rebooted from boot -> tome in ${tReboot}s (no Steam ticket crash!)"
+        # Step 3: Wait for reboot into tome module AND save load completion
+        $tReboot = Wait-LogPattern $proc $logPath "Reboot using\s+te4\s+1\.7\.6\s+tome" 20
+        Write-Host "[E2E] PASS Step 2: Rebooted from boot -> tome in ${tReboot}s (no Steam ticket crash!)"
+    } else {
+        Write-Host "[E2E] DirectLoadSave mode: launching straight into tome save '$DirectLoadSave'"
+    }
 
     $tLoad = Wait-LogPattern $proc $logPath "\[MODULE LOADER\] done loading module\s+Tales of Maj'Eyal(?! Main Menu)" 45
     Write-Host "[E2E] PASS Step 3a: Tales of Maj'Eyal module + addons loaded in +${tLoad}s"

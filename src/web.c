@@ -31,6 +31,7 @@
 #include "getself.h"
 #include "te4web.h"
 #include "web-external.h"
+#include "rhi/rhi.h"
 #include "lua_externs.h"
 
 /*
@@ -112,32 +113,27 @@ static int lua_web_toscreen(lua_State *L) {
 	if (tex) {
 		float r = 1, g = 1, b = 1, a = 1;
 
-		tglBindTexture(GL_TEXTURE_2D, *tex);
+		rhi_bind_texture(0, (RhiTex)(*tex), false);
 
-		GLfloat texcoords[2*4] = {
+		float texcoords[2*4] = {
 			0, 0,
 			0, 1,
 			1, 1,
 			1, 0,
 		};
-		GLfloat colors[4*4] = {
+		float colors[4*4] = {
 			r, g, b, a,
 			r, g, b, a,
 			r, g, b, a,
 			r, g, b, a,
 		};
-		glColorPointer(4, GL_FLOAT, 0, colors);
-		glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-
-		GLfloat vertices[2*4] = {
+		float vertices[2*4] = {
 			x, y,
 			x, y + h,
 			x + w, y + h,
 			x + w, y,
 		};
-		glVertexPointer(2, GL_FLOAT, 0, vertices);
-
-		glDrawArrays(GL_QUADS, 0, 4);
+		rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 	}
 	return 0;
 }
@@ -436,24 +432,12 @@ static void web_mutex_unlock(void *mutex) {
 }
 
 static void *web_make_texture(int w, int h) {
-	GLuint *tex = malloc(sizeof(GLuint));
-	glGenTextures(1, tex);
-	glBindTexture(GL_TEXTURE_2D, *tex);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
-	GLfloat largest_supported_anisotropy;
-	glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &largest_supported_anisotropy);
-	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, largest_supported_anisotropy);
-	unsigned char *buffer = calloc(w * h * 4, sizeof(unsigned char));
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, buffer);
+	RhiTex *tex = (RhiTex *)malloc(sizeof(RhiTex));
+	unsigned char *buffer = (unsigned char *)calloc((size_t)w * (size_t)h * 4, 1);
+	*tex = rhi_tex_create_2d(w, h, RHI_TEX_FMT_BGRA8, buffer, 0, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP);
 	free(buffer);
-
-	GLenum err = glGetError();
-	if (err != GL_NO_ERROR) {
-		printf("[WEBCORE] failing making a %dx%d texture, status %d\n", w, h, err);
-		glDeleteTextures(1, tex);
+	if (!*tex) {
+		printf("[WEBCORE] failing making a %dx%d texture\n", w, h);
 		free(tex);
 		return NULL;
 	}
@@ -461,15 +445,14 @@ static void *web_make_texture(int w, int h) {
 }
 static void web_del_texture(void *tex) {
 	if (!tex) return;
-	GLuint t = *((GLuint*)tex);
-	glDeleteTextures(1, &t);
+	RhiTex t = *((RhiTex *)tex);
+	rhi_tex_destroy(t);
 	free(tex);
 }
 static void web_texture_update(void *tex, int w, int h, const void* buffer) {
 	if (!tex) return;
-	GLuint t = *((GLuint*)tex);
-	tglBindTexture(GL_TEXTURE_2D, t);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, buffer);
+	RhiTex t = *((RhiTex *)tex);
+	rhi_tex_update_2d(t, 0, 0, w, h, RHI_TEX_FMT_BGRA8, buffer, 0);
 }
 
 static void web_key_mods(bool *shift, bool *ctrl, bool *alt, bool *meta) {

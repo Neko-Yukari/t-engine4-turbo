@@ -28,6 +28,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include "libtcod.h"
+#include "rhi/rhi.h"
 #include "noise.h"
 
 extern bool shaders_active;
@@ -275,17 +276,9 @@ static int noise_texture3d(lua_State *L)
 		}
 	}
 
-	GLuint *t = (GLuint*)lua_newuserdata(L, sizeof(GLuint));
+	RhiTex *t = (RhiTex *)lua_newuserdata(L, sizeof(RhiTex));
 	auxiliar_setclass(L, "gl{texture}", -1);
-
-	glGenTextures(1, t);
-	tglBindTexture(GL_TEXTURE_3D, *t);
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB8, w, h, d, 0, GL_RGB, GL_UNSIGNED_BYTE, map);
+	*t = rhi_tex_create_3d(w, h, d, RHI_TEX_FMT_RGB8, map, RHI_FILTER_LINEAR, RHI_WRAP_REPEAT);
 
 	free(map);
 	return 1;
@@ -312,16 +305,9 @@ static int noise_texture2d(lua_State *L)
 		}
 	}
 
-	GLuint *t = (GLuint*)lua_newuserdata(L, sizeof(GLuint));
+	RhiTex *t = (RhiTex *)lua_newuserdata(L, sizeof(RhiTex));
 	auxiliar_setclass(L, "gl{texture}", -1);
-
-	glGenTextures(1, t);
-	tglBindTexture(GL_TEXTURE_2D, *t);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, map);
+	*t = rhi_tex_create_2d(w, h, RHI_TEX_FMT_RGB8, map, 0, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_WRAP_REPEAT);
 
 	free(map);
 	return 1;
@@ -354,17 +340,10 @@ static int noise_texture2dstack(lua_State *L)
 		}
 
 		lua_pushnumber(L, k+1);
-		GLuint *t = (GLuint*)lua_newuserdata(L, sizeof(GLuint));
+		RhiTex *t = (RhiTex *)lua_newuserdata(L, sizeof(RhiTex));
 		auxiliar_setclass(L, "gl{texture}", -1);
 		lua_settable(L, -3);
-
-		glGenTextures(1, t);
-		tglBindTexture(GL_TEXTURE_2D, *t);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, map);
+		*t = rhi_tex_create_2d(w, h, RHI_TEX_FMT_RGB8, map, 0, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_WRAP_REPEAT);
 	}
 
 	free(map);

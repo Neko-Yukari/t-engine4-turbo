@@ -42,7 +42,7 @@ static void zip_sys_free(void *p) { free(p); }
  */
 #define ZIP_CACHE_BUCKETS        4096
 #define ZIP_CACHE_MAX_ENTRY_SIZE (512 * 1024)
-#define ZIP_CACHE_DEFAULT_BUDGET (48 * 1024 * 1024)
+#define ZIP_CACHE_DEFAULT_BUDGET (20 * 1024 * 1024)
 
 typedef struct _ZipCacheEntry {
     PHYSFS_uint64 pathHash;

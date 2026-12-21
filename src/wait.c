@@ -24,7 +24,7 @@
 #include "lualib.h"
 #include "core_lua.h"
 #include "tSDL.h"
-#include "tgl.h"
+#include "rhi/rhi.h"
 #include "types.h"
 #include "main.h"
 #include "music.h"
@@ -39,7 +39,7 @@ static int waited_count = 0;
 static int waited_count_max = 0;
 static long waited_ticks = 0;
 static int bkg_realw, bkg_realh, bkg_w, bkg_h;
-static GLuint bkg_t = 0;
+static RhiTex bkg_t = 0;
 static int wait_draw_ref = LUA_NOREF;
 
 static int draw_last_frame(lua_State *L)
@@ -49,24 +49,21 @@ static int draw_last_frame(lua_State *L)
 	float w = g_drawable_w / screen_zoom;
 	float h = g_drawable_h / screen_zoom;
 
-	GLfloat btexcoords[2*4] = {
+	float btexcoords[2*4] = {
 		0, (float)g_drawable_h/(float)bkg_realh,
 		(float)g_drawable_w/(float)bkg_realw, (float)g_drawable_h/(float)bkg_realh,
 		(float)g_drawable_w/(float)bkg_realw, 0,
 		0, 0
 	};
-	GLfloat bcolors[4*4] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
-	GLfloat bvertices[2*4] = {
+	float bcolors[4*4] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+	float bvertices[2*4] = {
 		0, 0,
 		w, 0,
 		w, h,
 		0, h,
 	};
-	glTexCoordPointer(2, GL_FLOAT, 0, btexcoords);
-	glColorPointer(4, GL_FLOAT, 0, bcolors);
-	tglBindTexture(GL_TEXTURE_2D, bkg_t);
-	glVertexPointer(2, GL_FLOAT, 0, bvertices);
-	glDrawArrays(GL_QUADS, 0, 4);
+	rhi_bind_texture(0, bkg_t, false);
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, bvertices, btexcoords, NULL, bcolors, 4);
 	return 0;
 }
 
@@ -118,7 +115,7 @@ static int enable(lua_State *L)
 		manual_ticks_enabled = FALSE;
 		waited_ticks = SDL_GetTicks();
 
-		SDL_GL_SwapWindow(window);
+		rhi_end_frame(true);
 
 		float w = g_drawable_w;
 		float h = g_drawable_h;
@@ -126,20 +123,18 @@ static int enable(lua_State *L)
 		bkg_w = w;
 		bkg_h = h;
 
-		glGenTextures(1, &bkg_t);
-		tglBindTexture(GL_TEXTURE_2D, bkg_t);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-
-		// In case we can't support NPOT textures round up to nearest POT
-		bkg_realw=1;
-		bkg_realh=1;
-		while (bkg_realw < w) bkg_realw *= 2;
-		while (bkg_realh < h) bkg_realh *= 2;
-		glTexImage2D(GL_TEXTURE_2D, 0, 3, bkg_realw, bkg_realh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
-		printf("Make wait background texture %d : %dx%d (%d, %d)\n", bkg_t, w, h, bkg_realw, bkg_realh);
+		if (rhi_has_npot()) {
+			bkg_realw = (int)w;
+			bkg_realh = (int)h;
+		} else {
+			bkg_realw = 1;
+			bkg_realh = 1;
+			while (bkg_realw < w) bkg_realw *= 2;
+			while (bkg_realh < h) bkg_realh *= 2;
+		}
+		bkg_t = rhi_tex_create_2d(bkg_realw, bkg_realh, RHI_TEX_FMT_RGBA8, NULL, 0, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_WRAP_REPEAT);
+		rhi_copy_screen_to_tex(bkg_t, (int)w, (int)h);
+		printf("Make wait background texture %u : %dx%d (%d, %d)\n", bkg_t, (int)w, (int)h, bkg_realw, bkg_realh);
 
 		int count = 300;
 		if (lua_isnumber(L, 1)) count = lua_tonumber(L, 1);
@@ -172,7 +167,7 @@ static int disable(lua_State *L)
 	{
 		if (bkg_t)
 		{
-			glDeleteTextures(1, &bkg_t);
+			rhi_tex_destroy(bkg_t);
 			bkg_t = 0;
 		}
 		if (wait_hooked) lua_sethook(L, NULL, 0, 0);

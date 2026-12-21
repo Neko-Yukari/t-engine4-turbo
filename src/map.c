@@ -28,6 +28,7 @@
 #include "map.h"
 #include "main.h"
 #include "script.h"
+#include "rhi/rhi.h"
 #include "useshader.h"
 
 #include "assert.h"
@@ -388,7 +389,7 @@ static bool _CheckGL_Error(const char* GLcall, const char* file, const int line)
 	GLenum errCode;
 	if((errCode = glGetError())!=GL_NO_ERROR)
 	{
-		printf("OPENGL ERROR #%i: (%s) in file %s on line %i\n",errCode,gluErrorString(errCode), file, line);
+		printf("OPENGL ERROR #%i in file %s on line %i\n", errCode, file, line);
 		printf("OPENGL Call: %s\n",GLcall);
 		return FALSE;
 	}
@@ -431,10 +432,6 @@ static int map_objects_toscreen(lua_State *L)
 		1, 1, 1, a,
 	};
 
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	glColorPointer(4, GL_FLOAT, 0, colors);
-	glVertexPointer(3, GL_FLOAT, 0, vertices);
-
 	/***************************************************
 	 * Render
 	 ***************************************************/
@@ -448,8 +445,7 @@ static int map_objects_toscreen(lua_State *L)
 		if (allow_shader && m->shader) useShader(m->shader, 0, 0, w, h, 0, 0, 1, 1, 1, 1, 1, a);
 		for (z = (!shaders_active) ? 0 : (m->nb_textures - 1); z >= 0; z--)
 		{
-			if (multitexture_active && shaders_active) tglActiveTexture(GL_TEXTURE0+z);
-			tglBindTexture(m->textures_is3d[z] ? GL_TEXTURE_3D : GL_TEXTURE_2D, m->textures[z]);
+			rhi_bind_texture((multitexture_active && shaders_active) ? z : 0, (RhiTex)m->textures[z], m->textures_is3d[z] ? true : false);
 		}
 
 		int nb = 0;
@@ -461,38 +457,35 @@ static int map_objects_toscreen(lua_State *L)
 			float dh = h * dm->dh;
 			int dz = moid;
 
-		 	if (m != dm && allow_shader && dm->shader) {
+			if (m != dm && allow_shader && dm->shader) {
 				for (z = dm->nb_textures - 1; z > 0; z--)
 				{
-					if (multitexture_active) tglActiveTexture(GL_TEXTURE0+z);
-					tglBindTexture(dm->textures_is3d[z] ? GL_TEXTURE_3D : GL_TEXTURE_2D, dm->textures[z]);
+					rhi_bind_texture(multitexture_active ? z : 0, (RhiTex)dm->textures[z], dm->textures_is3d[z] ? true : false);
 				}
-				if (dm->nb_textures && multitexture_active) tglActiveTexture(GL_TEXTURE0); // Switch back to default texture unit
+				useShader(dm->shader, 0, 0, w, h, 0, 0, 1, 1, 1, 1, 1, a);
+			}
 
-		 		useShader(dm->shader, 0, 0, w, h, 0, 0, 1, 1, 1, 1, 1, a);
-		 	}
-
-			tglBindTexture(GL_TEXTURE_2D, dm->textures[0]);
+			rhi_bind_texture(0, (RhiTex)dm->textures[0], false);
 
 			texcoords[0] = dm->tex_x[0]; texcoords[1] = dm->tex_y[0];
 			texcoords[2] = dm->tex_x[0] + dm->tex_factorx[0]; texcoords[3] = dm->tex_y[0];
 			texcoords[4] = dm->tex_x[0] + dm->tex_factorx[0]; texcoords[5] = dm->tex_y[0] + dm->tex_factory[0];
 			texcoords[6] = dm->tex_x[0]; texcoords[7] = dm->tex_y[0] + dm->tex_factory[0];
 
-			vertices[0] = dx; vertices[1] = dy; vertices[2] = dz;
-			vertices[3] = dw + dx; vertices[4] = dy; vertices[5] = dz;
-			vertices[6] = dw + dx; vertices[7] = dh + dy; vertices[8] = dz;
-			vertices[9] = dx; vertices[10] = dh + dy; vertices[11] = dz;
-			glDrawArrays(GL_QUADS, 0, 4);
+			vertices[0] = (float)dx; vertices[1] = (float)dy; vertices[2] = (float)dz;
+			vertices[3] = dw + dx; vertices[4] = (float)dy; vertices[5] = (float)dz;
+			vertices[6] = dw + dx; vertices[7] = dh + dy; vertices[8] = (float)dz;
+			vertices[9] = (float)dx; vertices[10] = dh + dy; vertices[11] = (float)dz;
+			rhi_draw_arrays(RHI_PRIM_QUADS, 3, vertices, texcoords, NULL, colors, 4);
 
 			if (m != dm) {
-		 		if (allow_shader && m->shader) useShader(m->shader, 0, 0, w, h, 0, 0, 1, 1, 1, 1, 1, a);
-		 		else tglUseProgramObject(0);
-		 	}
+				if (allow_shader && m->shader) useShader(m->shader, 0, 0, w, h, 0, 0, 1, 1, 1, 1, 1, a);
+				else rhi_use_program(0);
+			}
 
 			if (allow_cb && (dm->cb_ref != LUA_NOREF))
 			{
-				if (allow_shader && m->shader) tglUseProgramObject(0);
+				if (allow_shader && m->shader) rhi_use_program(0);
 				int dx = x + dm->dx * w, dy = y + dm->dy * h;
 				float dw = w * dm->dw;
 				float dh = h * dm->dh;
@@ -509,9 +502,7 @@ static int map_objects_toscreen(lua_State *L)
 					lua_pop(L, 1);
 				}
 				if (lua_isboolean(L, -1)) {
-					glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-					glColorPointer(4, GL_FLOAT, 0, colors);
-					glVertexPointer(3, GL_FLOAT, 0, vertices);
+					
 				}
 				lua_pop(L, 1);
 
@@ -522,7 +513,7 @@ static int map_objects_toscreen(lua_State *L)
 			nb++;
 		}
 
-		if (allow_shader && m->shader) tglUseProgramObject(0);
+		if (allow_shader && m->shader) rhi_use_program(0);
 
 		moid++;
 	}
@@ -536,68 +527,29 @@ static int map_objects_display(lua_State *L)
 {
 	if (!fbo_active) return 0;
 
-	int w = luaL_checknumber(L, 1);
-	int h = luaL_checknumber(L, 2);
+	int w = (int)luaL_checknumber(L, 1);
+	int h = (int)luaL_checknumber(L, 2);
 
-	// Setup our FBO
-	// WARNING: this is a static, only one FBO is ever made, and never deleted, for some reasons
-	// deleting it makes the game crash when doing a chain lightning spell under luajit1 ... (yeah I know .. weird)
-	static GLuint fbo = 0;
-	if (!fbo) CHECKGL(glGenFramebuffersEXT(1, &fbo));
-	CHECKGL(glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo));
+	RhiFbo prev_fbo = rhi_fbo_get_bound();
+	RhiTex img = rhi_tex_create_2d(w, h, RHI_TEX_FMT_RGBA8, NULL, 0, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_WRAP_REPEAT);
+	if (!img) return 0;
 
-	// Now setup a texture to render to
-	GLuint img;
-	CHECKGL(glGenTextures(1, &img));
-	tfglBindTexture(GL_TEXTURE_2D, img);
-	CHECKGL(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL));
-	CHECKGL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT));
-	CHECKGL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT));
-	CHECKGL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
-	CHECKGL(glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, img, 0));
+	rhi_fbo_begin_texture(img, w, h);
+	rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+	rhi_push_matrix();
+	rhi_load_identity();
+	rhi_ortho(0, w, 0, h, -101, 101);
+	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+	rhi_push_matrix();
+	rhi_load_identity();
 
-	GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
-	if(status != GL_FRAMEBUFFER_COMPLETE_EXT) return 0;
+	rhi_set_clear_color(0.0f, 0.0f, 0.0f, 0.0f);
+	rhi_clear(true, false);
 
-	// Set the viewport and save the old one
-	CHECKGL(glPushAttrib(GL_VIEWPORT_BIT));
+	float vertices[3*4];
+	float texcoords[2*4] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+	float colors[4*4] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 
-	CHECKGL(glViewport(0, 0, w, h));
-	glMatrixMode(GL_PROJECTION);
-	CHECKGL(glPushMatrix());
-	glLoadIdentity();
-	glOrtho(0, w, 0, h, -101, 101);
-	glMatrixMode( GL_MODELVIEW );
-	CHECKGL(glPushMatrix());
-	/* Reset The View */
-	glLoadIdentity();
-
-
-	tglClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
-	CHECKGL(glClear(GL_COLOR_BUFFER_BIT));
-	//CHECKGL(glLoadIdentity());
-
-	GLfloat vertices[3*4];
-	GLfloat texcoords[2*4] = {
-		0, 0,
-		1, 0,
-		1, 1,
-		0, 1,
-	};
-	GLfloat colors[4*4] = {
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 1, 1,
-	};
-
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-	glColorPointer(4, GL_FLOAT, 0, colors);
-	glVertexPointer(3, GL_FLOAT, 0, vertices);
-
-	/***************************************************
-	 * Render to buffer
-	 ***************************************************/
 	int moid = 3;
 	int dz = moid;
 	while (lua_isuserdata(L, moid))
@@ -605,89 +557,63 @@ static int map_objects_display(lua_State *L)
 		map_object *m = (map_object*)auxiliar_checkclass(L, "core{mapobj}", moid);
 		map_object *dm;
 
-		int z;
 		if (m->shader) useShader(m->shader, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1);
-		for (z = (!shaders_active) ? 0 : (m->nb_textures - 1); z >= 0; z--)
+		for (int z = (!shaders_active) ? 0 : (m->nb_textures - 1); z >= 0; z--)
 		{
-			if (multitexture_active && shaders_active) tglActiveTexture(GL_TEXTURE0+z);
-			tglBindTexture(m->textures_is3d[z] ? GL_TEXTURE_3D : GL_TEXTURE_2D, m->textures[z]);
+			rhi_bind_texture((multitexture_active && shaders_active) ? z : 0, (RhiTex)m->textures[z], m->textures_is3d[z] ? true : false);
 		}
 
 		dm = m;
 		while (dm)
 		{
-			tglBindTexture(GL_TEXTURE_2D, dm->textures[0]);
-
-			int dx = 0, dy = 0;
-
+			rhi_bind_texture(0, (RhiTex)dm->textures[0], false);
 			texcoords[0] = m->tex_x[0]; texcoords[1] = m->tex_y[0];
 			texcoords[2] = m->tex_x[0] + m->tex_factorx[0]; texcoords[3] = m->tex_y[0];
 			texcoords[4] = m->tex_x[0] + m->tex_factorx[0]; texcoords[5] = m->tex_y[0] + m->tex_factory[0];
 			texcoords[6] = m->tex_x[0]; texcoords[7] = m->tex_y[0] + m->tex_factory[0];
 
-			vertices[0] = dx; vertices[1] = dy; vertices[2] = dz;
-			vertices[3] = w + dx; vertices[4] = dy; vertices[5] = dz;
-			vertices[6] = w + dx; vertices[7] = h + dy; vertices[8] = dz;
-			vertices[9] = dx; vertices[10] = h + dy; vertices[11] = dz;
-			glDrawArrays(GL_QUADS, 0, 4);
+			vertices[0] = 0; vertices[1] = 0; vertices[2] = (float)dz;
+			vertices[3] = (float)w; vertices[4] = 0; vertices[5] = (float)dz;
+			vertices[6] = (float)w; vertices[7] = (float)h; vertices[8] = (float)dz;
+			vertices[9] = 0; vertices[10] = (float)h; vertices[11] = (float)dz;
+			rhi_draw_arrays(RHI_PRIM_QUADS, 3, vertices, texcoords, NULL, colors, 4);
 
 			dm = dm->next;
 			dz++;
 		}
 
-		if (m->shader) tglUseProgramObject(0);
-
+		if (m->shader) rhi_use_program(0);
 		moid++;
 	}
-	/***************************************************
-	 ***************************************************/
 
-	// Unbind texture from FBO and then unbind FBO
-	CHECKGL(glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, 0, 0));
-	CHECKGL(glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gl_c_fbo));
-	// Restore viewport
-	CHECKGL(glPopAttrib());
+	rhi_fbo_end_texture(prev_fbo);
+	rhi_pop_matrix();
+	rhi_matrix_mode(RHI_MATRIX_PROJECTION);
+	rhi_pop_matrix();
+	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
+	rhi_set_clear_color(0.0f, 0.0f, 0.0f, 1.0f);
 
-	// Cleanup
-	// No, dot not it's a static, see upwards
-//	CHECKGL(glDeleteFramebuffersEXT(1, &fbo));
-
-	CHECKGL(glPopMatrix());
-	glMatrixMode(GL_PROJECTION);
-	CHECKGL(glPopMatrix());
-	glMatrixMode( GL_MODELVIEW );
-
-	tglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
-
-
-	// Now register the texture to lua
-	GLuint *t = (GLuint*)lua_newuserdata(L, sizeof(GLuint));
+	RhiTex *t = (RhiTex *)lua_newuserdata(L, sizeof(RhiTex));
 	auxiliar_setclass(L, "gl{texture}", -1);
 	*t = img;
-
 	return 1;
 }
 
 static void setup_seens_texture(map_type *map)
 {
-	if (map->seens_texture) glDeleteTextures(1, &(map->seens_texture));
+	if (map->seens_texture) rhi_tex_destroy((RhiTex)map->seens_texture);
 	if (map->seens_map) free(map->seens_map);
 
 	int f = (map->is_hex & 1);
-	int realw=1;
+	int realw = 1;
 	while (realw < f + (1+f)*(map->w+10)) realw *= 2;
-	int realh=1;
+	int realh = 1;
 	while (realh < f + (1+f)*(map->h+10)) realh *= 2;
 	map->seens_map_w = realw;
 	map->seens_map_h = realh;
 
-	glGenTextures(1, &(map->seens_texture));
-	printf("C Map seens texture: %d (%dx%d)\n", map->seens_texture, map->w+10, map->h+10);
-	tglBindTexture(GL_TEXTURE_2D, map->seens_texture);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexImage2D(GL_TEXTURE_2D, 0, 4, map->seens_map_w, map->seens_map_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+	map->seens_texture = rhi_tex_create_2d(map->seens_map_w, map->seens_map_h, RHI_TEX_FMT_BGRA8, NULL, 0, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP);
+	printf("C Map seens texture: %u (%dx%d)\n", (unsigned)map->seens_texture, map->w+10, map->h+10);
 	map->seens_map = calloc((map->seens_map_w)*(map->seens_map_h)*4, sizeof(GLubyte));
 	map->seen_changed = TRUE;
 
@@ -854,11 +780,11 @@ static int map_free(lua_State *L)
 
 	luaL_unref(L, LUA_REGISTRYINDEX, map->mo_list_ref);
 
-	glDeleteTextures(1, &map->seens_texture);
+	if (map->seens_texture) rhi_tex_destroy((RhiTex)map->seens_texture);
 	free(map->seens_map);
 
 	if (map->minimap) free(map->minimap);
-	if (map->mm_texture) glDeleteTextures(1, &map->mm_texture);
+	if (map->mm_texture) rhi_tex_destroy((RhiTex)map->mm_texture);
 
 	lua_pushnumber(L, 1);
 	return 1;
@@ -1174,7 +1100,7 @@ static int map_get_seensinfo(lua_State *L)
 
 static void map_update_seen_texture(map_type *map)
 {
-	tglBindTexture(GL_TEXTURE_2D, map->seens_texture);
+	rhi_bind_texture(0, (RhiTex)map->seens_texture, false);
 	gl_c_texture = -1;
 
 	int mx = map->used_mx;
@@ -1301,7 +1227,7 @@ static void map_update_seen_texture(map_type *map)
 		// Skip the rest of the texture, silly GPUs not supporting NPOT textures!
 		//ptr += (map->seens_map_w - map->w) * 4;
 	}
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, map->seens_map_w, map->seens_map_h, GL_BGRA, GL_UNSIGNED_BYTE, seens);
+	rhi_tex_update_2d((RhiTex)map->seens_texture, 0, 0, map->seens_map_w, map->seens_map_h, RHI_TEX_FMT_BGRA8, seens, 0);
 }
 
 static int map_update_seen_texture_lua(lua_State *L)
@@ -1330,33 +1256,13 @@ static int map_draw_seen_texture(lua_State *L)
 	y -= map->tile_h * (map->used_animdy + map->oldmy);
 
 
-	tglBindTexture(GL_TEXTURE_2D, map->seens_texture);
+	rhi_bind_texture(0, (RhiTex)map->seens_texture, false);
 
 	int f = 1 + (map->is_hex & 1);
-	GLfloat texcoords[2*4] = {
-		0, 0,
-		0, f,
-		f, f,
-		f, 0,
-	};
-	GLfloat colors[4*4] = {
-		1,1,1,1,
-		1,1,1,1,
-		1,1,1,1,
-		1,1,1,1,
-	};
-	glColorPointer(4, GL_FLOAT, 0, colors);
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-
-	GLfloat vertices[2*4] = {
-		x, y,
-		x, y + h,
-		x + w, y + h,
-		x + w, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-
-	glDrawArrays(GL_QUADS, 0, 4);
+	float texcoords[2*4] = { 0, 0, 0, (float)f, (float)f, (float)f, (float)f, 0 };
+	float colors[4*4] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+	float vertices[2*4] = { (float)x, (float)y, (float)x, (float)(y + h), (float)(x + w), (float)(y + h), (float)(x + w), (float)y };
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 	return 0;
 }
 
@@ -1366,9 +1272,7 @@ static int map_bind_seen_texture(lua_State *L)
 	int unit = luaL_checknumber(L, 2);
 	if (unit > 0 && !multitexture_active) return 0;
 
-	if (unit > 0) tglActiveTexture(GL_TEXTURE0+unit);
-	tglBindTexture(GL_TEXTURE_2D, map->seens_texture);
-	if (unit > 0) tglActiveTexture(GL_TEXTURE0);
+	rhi_bind_texture(unit, (RhiTex)map->seens_texture, false);
 
 	return 0;
 }
@@ -1418,25 +1322,21 @@ static int map_get_scroll(lua_State *L)
 }
 
 #define useDefaultShader(map) { \
-	if (map->default_shader) tglUseProgramObject(map->default_shader->shader) \
-	else tglUseProgramObject(0) \
+	if (map->default_shader) rhi_use_program((RhiProgram)map->default_shader->shader); \
+	else rhi_use_program(0); \
 }
 
 #define useNoShader() { \
-	tglUseProgramObject(0); \
+	rhi_use_program(0); \
 }
 
 #define unbatchQuads(vert, col) { \
-	if ((vert)) glDrawArrays(GL_TRIANGLES, 0, (vert) / 2); \
+	if ((vert)) rhi_draw_arrays(RHI_PRIM_TRIANGLES, 2, vertices, texcoords, NULL, colors, (vert) / 2); \
 	(vert) = 0; \
 	(col) = 0; \
 }
 
-#define setMapGLArrays(vertices, texcoords, colors) { \
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords); \
-	glVertexPointer(2, GL_FLOAT, 0, vertices); \
-	glColorPointer(4, GL_FLOAT, 0, colors);	 \
-}
+#define setMapGLArrays(vertices, texcoords, colors) do { } while (0)
 
 void do_quad(lua_State *L, const map_object *m, const map_object *dm, const map_type *map,
 		float *vertices, float *texcoords, float *colors, int *vert_idx, int
@@ -1586,7 +1486,7 @@ void display_map_quad(lua_State *L, int *vert_idx, int *col_idx, map_type *map, 
 	}
 	if (gl_c_texture != m->textures[0])
 	{
-		tglBindTexture(GL_TEXTURE_2D, m->textures[0]);
+		rhi_bind_texture(0, (RhiTex)m->textures[0], false);
 	}
 
 	/********************************************************
@@ -1597,10 +1497,9 @@ void display_map_quad(lua_State *L, int *vert_idx, int *col_idx, map_type *map, 
 	if (m->shader) useShader(m->shader, dx, dy, map->tile_w, map->tile_h, m->tex_x[0], m->tex_y[0], m->tex_factorx[0], m->tex_factory[0], r, g, b, a);
 	for (z = (!shaders_active) ? 0 : (m->nb_textures - 1); z > 0; z--)
 	{
-		if (multitexture_active && shaders_active) tglActiveTexture(GL_TEXTURE0+z);
-		tglBindTexture(m->textures_is3d[z] ? GL_TEXTURE_3D : GL_TEXTURE_2D, m->textures[z]);
+		rhi_bind_texture((multitexture_active && shaders_active) ? z : 0, (RhiTex)m->textures[z], m->textures_is3d[z] ? true : false);
 	}
-	if (m->nb_textures && multitexture_active && shaders_active) tglActiveTexture(GL_TEXTURE0); // Switch back to default texture unit
+	
 
 	/********************************************************
 	 ** Compute/display movement and motion blur
@@ -1641,10 +1540,9 @@ void display_map_quad(lua_State *L, int *vert_idx, int *col_idx, map_type *map, 
 
 								for (zc = dm->nb_textures - 1; zc > 0; zc--)
 								{
-									if (multitexture_active) tglActiveTexture(GL_TEXTURE0+zc);
-									tglBindTexture(dm->textures_is3d[zc] ? GL_TEXTURE_3D : GL_TEXTURE_2D, dm->textures[zc]);
+									rhi_bind_texture(multitexture_active ? zc : 0, (RhiTex)dm->textures[zc], dm->textures_is3d[zc] ? true : false);
 								}
-								if (dm->nb_textures && multitexture_active) tglActiveTexture(GL_TEXTURE0); // Switch back to default texture unit
+								
 
 						 		useShader(dm->shader, dx, dy, map->tile_w, map->tile_h, dm->tex_x[0], dm->tex_y[0], dm->tex_factorx[0], dm->tex_factory[0], r, g, b, a);
 						 	}
@@ -1652,7 +1550,7 @@ void display_map_quad(lua_State *L, int *vert_idx, int *col_idx, map_type *map, 
 						 	if (gl_c_texture != dm->textures[0]) {
 								unbatchQuads((*vert_idx), (*col_idx));
 								// printf(" -- unbatch6\n");
-								tglBindTexture(GL_TEXTURE_2D, dm->textures[0]);
+								rhi_bind_texture(0, (RhiTex)dm->textures[0], false);
 						 	}
 							do_quad(L, m, dm, map, vertices, texcoords, colors,
 								vert_idx,
@@ -1703,7 +1601,7 @@ void display_map_quad(lua_State *L, int *vert_idx, int *col_idx, map_type *map, 
 	 ** Display the entity
 	 ********************************************************/
 	dm = m;
-	tglBindTexture(GL_TEXTURE_2D, m->textures[0]);
+	rhi_bind_texture(0, (RhiTex)m->textures[0], false);
 	while (dm)
 	{
 		if (!dm->anim_max) anim = 0;
@@ -1726,10 +1624,9 @@ void display_map_quad(lua_State *L, int *vert_idx, int *col_idx, map_type *map, 
 
 			for (zc = dm->nb_textures - 1; zc > 0; zc--)
 			{
-				if (multitexture_active) tglActiveTexture(GL_TEXTURE0+zc);
-				tglBindTexture(dm->textures_is3d[zc] ? GL_TEXTURE_3D : GL_TEXTURE_2D, dm->textures[zc]);
+				rhi_bind_texture(multitexture_active ? zc : 0, (RhiTex)dm->textures[zc], dm->textures_is3d[zc] ? true : false);
 			}
-			if (dm->nb_textures && multitexture_active) tglActiveTexture(GL_TEXTURE0); // Switch back to default texture unit
+			
 
 	 		useShader(dm->shader, dx, dy, map->tile_w, map->tile_h, dm->tex_x[0], dm->tex_y[0], dm->tex_factorx[0], dm->tex_factory[0], r, g, b, a);
 	 	}
@@ -1737,7 +1634,7 @@ void display_map_quad(lua_State *L, int *vert_idx, int *col_idx, map_type *map, 
 	 	if (gl_c_texture != dm->textures[0]) {
 			unbatchQuads((*vert_idx), (*col_idx));
 			// printf(" -- unbatch6\n");
-			tglBindTexture(GL_TEXTURE_2D, dm->textures[0]);
+			rhi_bind_texture(0, (RhiTex)dm->textures[0], false);
 	 	}
 
 		do_quad(L, m, dm, map, vertices, texcoords, colors,
@@ -1890,9 +1787,7 @@ static int map_to_screen(lua_State *L)
 				lua_pop(L, 1);
 			}
 			if (lua_isboolean(L, -1)) {
-				glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-				glVertexPointer(2, GL_FLOAT, 0, vertices);
-				glColorPointer(4, GL_FLOAT, 0, colors);
+				
 			}
 			lua_pop(L, 1);
 		}
@@ -1947,24 +1842,21 @@ static int map_line_grids(lua_State *L) {
 
 	if (lua_isuserdata(L, 4))
 	{
-		GLuint *t = (GLuint*)auxiliar_checkclass(L, "gl{texture}", 4);
-		tglBindTexture(GL_TEXTURE_2D, *t);
+		RhiTex *t = (RhiTex *)auxiliar_checkclass(L, "gl{texture}", 4);
+		rhi_bind_texture(0, *t, false);
 	}
 	else if (lua_toboolean(L, 4))
 	{
-		// Do nothing, we keep the currently bound texture
+		// Keep currently bound texture
 	}
 	else
 	{
-		tfglBindTexture(GL_TEXTURE_2D, gl_tex_white);
+		rhi_bind_texture(0, (RhiTex)gl_tex_white, false);
 	}
 
-	glTranslatef(x - map->used_animdx * map->tile_w, y - map->used_animdy * map->tile_h, 0);
-	glVertexPointer(2, GL_FLOAT, 0, map->grid_lines_vertices);
-	glColorPointer(4, GL_FLOAT, 0, map->grid_lines_colors);
-	glTexCoordPointer(2, GL_FLOAT, 0, map->grid_lines_textures);
-	glDrawArrays(GL_QUADS, 0, map->nb_grid_lines_vertices * 4);
-	glTranslatef(-x + map->used_animdx * map->tile_w, -y + map->used_animdy * map->tile_h, 0);
+	rhi_translate(x - map->used_animdx * map->tile_w, y - map->used_animdy * map->tile_h, 0);
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, map->grid_lines_vertices, map->grid_lines_textures, NULL, map->grid_lines_colors, map->nb_grid_lines_vertices * 4);
+	rhi_translate(-x + map->used_animdx * map->tile_w, -y + map->used_animdy * map->tile_h, 0);
 	return 0;	
 }
 
@@ -1987,31 +1879,24 @@ static int minimap_to_screen(lua_State *L)
 	// Create/recreate the minimap data if needed
 	if (map->mm_w != mdw || map->mm_h != mdh)
 	{
-		if (map->mm_texture) glDeleteTextures(1, &(map->mm_texture));
+		if (map->mm_texture) rhi_tex_destroy((RhiTex)map->mm_texture);
 		if (map->minimap) free(map->minimap);
 
-		// In case we can't support NPOT textures round up to nearest POT
-		int realw=1;
-		int realh=1;
+		int realw = 1;
+		int realh = 1;
 		while (realw < mdw) realw *= 2;
 		while (realh < f + (1+f)*mdh) realh *= 2;
 
-		glGenTextures(1, &(map->mm_texture));
 		map->mm_w = mdw;
 		map->mm_h = mdh;
 		map->mm_rw = realw;
 		map->mm_rh = realh;
-		printf("C Map minimap texture: %d (%dx%d; %dx%d)\n", map->mm_texture, mdw, mdh, realw, realh);
-		tglBindTexture(GL_TEXTURE_2D, map->mm_texture);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glTexImage2D(GL_TEXTURE_2D, 0, 4, realw, realh, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+		map->mm_texture = rhi_tex_create_2d(realw, realh, RHI_TEX_FMT_BGRA8, NULL, 0, RHI_FILTER_NEAREST, RHI_FILTER_NEAREST, RHI_WRAP_REPEAT);
+		printf("C Map minimap texture: %u (%dx%d; %dx%d)\n", (unsigned)map->mm_texture, mdw, mdh, realw, realh);
 		map->minimap = calloc(realw*realh*4, sizeof(GLubyte));
 	}
 
-	tglBindTexture(GL_TEXTURE_2D, map->mm_texture);
+	rhi_bind_texture(0, (RhiTex)map->mm_texture, false);
 
 	int ptr;
 	GLubyte *mm = map->minimap;
@@ -2063,32 +1948,22 @@ static int minimap_to_screen(lua_State *L)
 			}
 		}
 	}
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, map->mm_rw, map->mm_rh, GL_BGRA, GL_UNSIGNED_BYTE, mm);
+	rhi_tex_update_2d((RhiTex)map->mm_texture, 0, 0, map->mm_rw, map->mm_rh, RHI_TEX_FMT_BGRA8, mm, 0);
 
-	// Display it
-	GLfloat texcoords[2*4] = {
+	float texcoords[2*4] = {
 		0, 0,
 		0, (float)((1+f)*mdh)/(float)map->mm_rh,
 		(float)mdw/(float)map->mm_rw, (float)((1+f)*mdh)/(float)map->mm_rh,
 		(float)mdw/(float)map->mm_rw, 0,
 	};
-	GLfloat colors[4*4] = {
-		1,1,1,1,
-		1,1,1,1,
-		1,1,1,1,
-		1,1,1,1,
+	float colors[4*4] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+	float vertices[2*4] = {
+		(float)x, (float)y,
+		(float)x, (float)(y + mdh * map->minimap_gridsize),
+		(float)(x + mdw * map->minimap_gridsize), (float)(y + mdh * map->minimap_gridsize),
+		(float)(x + mdw * map->minimap_gridsize), (float)y,
 	};
-	glColorPointer(4, GL_FLOAT, 0, colors);
-	glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-
-	GLfloat vertices[2*4] = {
-		x, y,
-		x, y + mdh * map->minimap_gridsize,
-		x + mdw * map->minimap_gridsize, y + mdh * map->minimap_gridsize,
-		x + mdw * map->minimap_gridsize, y,
-	};
-	glVertexPointer(2, GL_FLOAT, 0, vertices);
-	glDrawArrays(GL_QUADS, 0, 4);
+	rhi_draw_arrays(RHI_PRIM_QUADS, 2, vertices, texcoords, NULL, colors, 4);
 //	printf("display mm %dx%d :: %dx%d\n",x,y,mdw,mdh);
 	return 0;
 }

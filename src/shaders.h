@@ -7,7 +7,7 @@ bool _CheckGL_Error(const char* GLcall, const char* file, const int line)
     GLenum errCode;
     if((errCode = glGetError())!=GL_NO_ERROR)
     {
-		printf("OPENGL ERROR #%i: (%s) in file %s on line %i\n",errCode,gluErrorString(errCode), file, line);
+		printf("OPENGL ERROR #%i in file %s on line %i\n", errCode, file, line);
         printf("OPENGL Call: %s\n",GLcall);
         return FALSE;
     }

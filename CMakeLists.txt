@@ -229,9 +229,9 @@ if(TE4_ENABLE_VULKAN)
 endif()
 
 # ----------------------------------------------------------------------------
-# 7. LuaJIT 2.1 (replaces 2013 LuaJIT 2.0.2)
+# 7. LuaJIT 2.0 (v2.0.5+ HEAD — 100% bytecode-compatible with official 2.0.2 saves)
 # ----------------------------------------------------------------------------
-te4_declare_dep(luajit https://github.com/LuaJIT/LuaJIT.git v2.1)
+te4_declare_dep(luajit https://github.com/LuaJIT/LuaJIT.git v2.0)
 FetchContent_Populate(luajit)
 set(LUAJIT_SRC_DIR "${luajit_SOURCE_DIR}/src")
 set(LUAJIT_LIB "${CMAKE_BINARY_DIR}/luajit-build/libluajit.a")
@@ -258,13 +258,13 @@ if(MINGW)
         OUTPUT "${LUAJIT_LIB}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/luajit-build"
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${luajit_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/luajit-build/src-tree"
-        COMMAND ${CMAKE_COMMAND} -DLUAJIT_SRC_DIR="${CMAKE_BINARY_DIR}/luajit-build/src-tree/src" -P "${CMAKE_SOURCE_DIR}/cmake/patch_luajit21.cmake"
+        COMMAND ${CMAKE_COMMAND} -DLUAJIT_SRC_DIR="${CMAKE_BINARY_DIR}/luajit-build/src-tree/src" -P "${CMAKE_SOURCE_DIR}/cmake/patch_luajit.cmake"
         COMMAND ${CMAKE_COMMAND} -E env "PATH=${CC_DIR};${SH_DIR};${_TE4_ENV_PATH}" -- "${MAKE_EXECUTABLE}" -j4 -C "${CMAKE_BINARY_DIR}/luajit-build/src-tree/src" ${LJ_SHELL_ARG} BUILDMODE=static TARGET_SYS=Windows HOST_CC="${LJ_CC}" CC="${LJ_CC}" XCFLAGS="-DLUAJIT_ENABLE_LUA52COMPAT=0 -I${CMAKE_SOURCE_DIR}/src/physfs" libluajit.a
         COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_BINARY_DIR}/luajit-build/src-tree/src/libluajit.a" "${LUAJIT_LIB}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/cmake/patch_luajit21.cmake"
-        COMMENT "Patching and building LuaJIT 2.1 static library (PhysFS-enabled)"
+        DEPENDS "${CMAKE_SOURCE_DIR}/cmake/patch_luajit.cmake"
+        COMMENT "Patching and building LuaJIT 2.0 static library (PhysFS-enabled)"
     )
-    add_custom_target(luajit21_build DEPENDS "${LUAJIT_LIB}")
+    add_custom_target(luajit20_build DEPENDS "${LUAJIT_LIB}")
 endif()
 
 # ----------------------------------------------------------------------------
@@ -399,12 +399,19 @@ target_include_directories(te4_utf8proc PRIVATE ${TE4_COMMON_INCLUDES})
 # 9. Main executable: t-engine
 # ----------------------------------------------------------------------------
 file(GLOB TE4_CORE_SOURCES src/*.c)
+list(APPEND TE4_CORE_SOURCES
+    src/rhi/rhi_matrix.c
+    src/rhi/rhi_batch.c
+    src/rhi/rhi_dispatch.c
+    src/rhi/rhi_gl.c
+    src/rhi/rhi_vk_stub.c
+)
 if(WIN32)
     list(APPEND TE4_CORE_SOURCES src/windows/icon.rc)
 endif()
 
 add_executable(t-engine WIN32 ${TE4_CORE_SOURCES})
-add_dependencies(t-engine luajit21_build)
+add_dependencies(t-engine luajit20_build)
 if(WIN32 AND MINGW AND NOT TE4_STATIC_OPENAL)
     add_dependencies(t-engine openal_import_lib)
 endif()
@@ -471,13 +478,22 @@ elseif(WIN32 AND MINGW)
 endif()
 
 if(TE4_ENABLE_VULKAN)
-    target_link_libraries(t-engine PRIVATE glslang SPIRV)
+    target_link_libraries(t-engine PRIVATE glslang glslang-default-resource-limits SPIRV)
+
+    add_executable(te4_shader_test
+        tools/te4_shader_test.cpp
+        src/rhi/glsl_transpile.cpp
+    )
+    target_include_directories(te4_shader_test PRIVATE "${glslang_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/src")
+    target_link_libraries(te4_shader_test PRIVATE glslang glslang-default-resource-limits SPIRV)
+    if(MINGW)
+        target_link_options(te4_shader_test PRIVATE -static-libgcc -static-libstdc++)
+    endif()
 endif()
 
 if(WIN32 AND MINGW)
     target_link_libraries(t-engine PRIVATE
         opengl32
-        glu32
         wsock32
         ws2_32
         winmm

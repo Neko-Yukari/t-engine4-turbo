@@ -241,9 +241,10 @@ void openal_get_devices()
 }
 
 int init_openal() {
-	openal_get_devices();
 	audioDevice = alcOpenDevice(NULL);
 	if (audioDevice == NULL) return 0;
+	const ALCchar *devName = alcGetString(audioDevice, ALC_DEVICE_SPECIFIER);
+	printf("OpenAL device opened: %s\n", devName ? devName : "default");
 	audioContext = alcCreateContext(audioDevice, NULL);
 	if (audioContext == NULL) {
 		alcCloseDevice(audioDevice);
