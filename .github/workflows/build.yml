@@ -1,0 +1,64 @@
+name: Build T-Engine4-Turbo (Windows)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-win32:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (MinGW32 toolchain)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          install: >-
+            mingw-w64-i686-gcc
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-make
+            git
+            zip
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-win32 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-O2" \
+            -DCMAKE_CXX_FLAGS="-O2"
+
+      - name: Build t-engine.exe
+        run: |
+          cmake --build build-win32 --parallel
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist
+          cp build-win32/t-engine.exe dist/
+          cp README.md COPYING dist/
+          cd dist && zip -r ../t-engine4-turbo-1.7.6-win32.zip .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: t-engine4-turbo-win32
+          path: t-engine4-turbo-1.7.6-win32.zip
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: t-engine4-turbo-1.7.6-win32.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
