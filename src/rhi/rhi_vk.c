@@ -12,6 +12,16 @@
 */
 #ifdef TE4_ENABLE_VULKAN
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
+#endif
+
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
@@ -25,10 +35,6 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 #ifndef GL_ZERO
 #define GL_ZERO                     0x0000
@@ -312,6 +318,7 @@ static VkImageView s_sw_views[MAX_SWAPCHAIN_IMAGES];
 static VkSemaphore s_render_done[MAX_SWAPCHAIN_IMAGES];
 static VkFence s_images_in_flight[MAX_SWAPCHAIN_IMAGES];
 static bool s_sw_can_blit = false;
+static bool s_has_fse = false;
 
 /* Path B fallback present pipeline (fullscreen triangle with Y-flip) */
 static VkRenderPass s_present_rp = VK_NULL_HANDLE;
@@ -2051,7 +2058,6 @@ static void vk_begin_frame(void) {
         SDL_Vulkan_GetDrawableSize(s_win, &dw, &dh);
         if (dw > 0 && dh > 0) {
             pfn_vkDeviceWaitIdle(s_dev);
-            destroy_swapchain();
             create_swapchain_and_targets(dw, dh);
             s_need_swapchain_recreate = false;
         }
@@ -2314,18 +2320,22 @@ static void destroy_screen_targets(void) {
     s_scr_col_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
-static void destroy_swapchain(void) {
+static void destroy_swapchain_attachments(void) {
     for (uint32_t i = 0; i < s_sw_count; i++) {
         if (s_present_fbos[i] != VK_NULL_HANDLE) { pfn_vkDestroyFramebuffer(s_dev, s_present_fbos[i], NULL); s_present_fbos[i] = VK_NULL_HANDLE; }
         if (s_sw_views[i] != VK_NULL_HANDLE) { pfn_vkDestroyImageView(s_dev, s_sw_views[i], NULL); s_sw_views[i] = VK_NULL_HANDLE; }
         if (s_render_done[i] != VK_NULL_HANDLE) { pfn_vkDestroySemaphore(s_dev, s_render_done[i], NULL); s_render_done[i] = VK_NULL_HANDLE; }
         s_images_in_flight[i] = VK_NULL_HANDLE;
     }
+    s_sw_count = 0;
+}
+
+static void destroy_swapchain(void) {
+    destroy_swapchain_attachments();
     if (s_swapchain != VK_NULL_HANDLE) {
         pfn_vkDestroySwapchainKHR(s_dev, s_swapchain, NULL);
         s_swapchain = VK_NULL_HANDLE;
     }
-    s_sw_count = 0;
 }
 
 static bool create_swapchain_and_targets(int w, int h) {
@@ -2383,6 +2393,9 @@ static bool create_swapchain_and_targets(int w, int h) {
         }
     }
 
+    VkSwapchainKHR old_sc = s_swapchain;
+    destroy_swapchain_attachments();
+
     VkSwapchainCreateInfoKHR sci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
     sci.surface = s_surface;
     sci.minImageCount = img_count;
@@ -2403,8 +2416,29 @@ static bool create_swapchain_and_targets(int w, int h) {
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = pmode;
     sci.clipped = VK_TRUE;
+    sci.oldSwapchain = old_sc;
 
-    if (pfn_vkCreateSwapchainKHR(s_dev, &sci, NULL, &s_swapchain) != VK_SUCCESS) return false;
+#ifdef _WIN32
+    VkSurfaceFullScreenExclusiveInfoEXT fse_info = {
+        VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT,
+        NULL,
+        VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT
+    };
+    if (s_has_fse) {
+        sci.pNext = &fse_info;
+    }
+#endif
+
+    VkSwapchainKHR new_sc = VK_NULL_HANDLE;
+    VkResult cr = pfn_vkCreateSwapchainKHR(s_dev, &sci, NULL, &new_sc);
+    if (old_sc != VK_NULL_HANDLE) {
+        pfn_vkDestroySwapchainKHR(s_dev, old_sc, NULL);
+    }
+    if (cr != VK_SUCCESS) {
+        s_swapchain = VK_NULL_HANDLE;
+        return false;
+    }
+    s_swapchain = new_sc;
     s_sw_count = MAX_SWAPCHAIN_IMAGES;
     pfn_vkGetSwapchainImagesKHR(s_dev, s_swapchain, &s_sw_count, s_sw_imgs);
 
@@ -2464,6 +2498,7 @@ static bool vk_init(SDL_Window *window, bool vsync, bool vk_validation) {
     s_win = window;
     s_vsync = vsync;
     s_val_errors = 0;
+    s_has_fse = false;
 
     pfn_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
     if (!pfn_vkGetInstanceProcAddr) {
@@ -2486,6 +2521,7 @@ static bool vk_init(SDL_Window *window, bool vsync, bool vk_validation) {
     SDL_Vulkan_GetInstanceExtensions(window, &ext_count, exts);
 
     bool has_debug_utils = false;
+    bool has_surf_caps2 = false;
     uint32_t avail_ec = 0;
     pfn_vkEnumerateInstanceExtensionProperties(NULL, &avail_ec, NULL);
     if (avail_ec > 0 && avail_ec < 256) {
@@ -2495,15 +2531,32 @@ static bool vk_init(SDL_Window *window, bool vsync, bool vk_validation) {
             for (uint32_t i = 0; i < avail_ec; i++) {
                 if (strcmp(ae[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
                     has_debug_utils = true;
-                    break;
+                } else if (strcmp(ae[i].extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0) {
+                    has_surf_caps2 = true;
                 }
             }
             free(ae);
         }
     }
-    if (vk_validation && has_debug_utils) {
+    if (vk_validation && has_debug_utils && ext_count < 32) {
         exts[ext_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     }
+#ifdef _WIN32
+    if (has_surf_caps2 && ext_count < 32) {
+        bool already = false;
+        for (uint32_t i = 0; i < ext_count; i++) {
+            if (strcmp(exts[i], VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0) {
+                already = true;
+                break;
+            }
+        }
+        if (!already) {
+            exts[ext_count++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+        }
+    }
+#else
+    (void)has_surf_caps2;
+#endif
 
     const char *layers[4];
     uint32_t layer_count = 0;
@@ -2636,11 +2689,33 @@ static bool vk_init(SDL_Window *window, bool vsync, bool vk_validation) {
         qcis[1].pQueuePriorities = &qprio;
     }
 
-    const char *dev_exts[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *dev_exts[2];
+    uint32_t dev_ext_count = 0;
+    dev_exts[dev_ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+#ifdef _WIN32
+    if (has_surf_caps2) {
+        uint32_t dec = 0;
+        pfn_vkEnumerateDeviceExtensionProperties(s_phys, NULL, &dec, NULL);
+        if (dec > 0 && dec < 1024) {
+            VkExtensionProperties *de = (VkExtensionProperties *)malloc(dec * sizeof(VkExtensionProperties));
+            if (de) {
+                pfn_vkEnumerateDeviceExtensionProperties(s_phys, NULL, &dec, de);
+                for (uint32_t i = 0; i < dec; i++) {
+                    if (strcmp(de[i].extensionName, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0) {
+                        dev_exts[dev_ext_count++] = VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME;
+                        s_has_fse = true;
+                        break;
+                    }
+                }
+                free(de);
+            }
+        }
+    }
+#endif
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = nq;
     dci.pQueueCreateInfos = qcis;
-    dci.enabledExtensionCount = 1;
+    dci.enabledExtensionCount = dev_ext_count;
     dci.ppEnabledExtensionNames = dev_exts;
     if (pfn_vkCreateDevice(s_phys, &dci, NULL, &s_dev) != VK_SUCCESS) goto fail;
 
@@ -2749,11 +2824,11 @@ static bool vk_init(SDL_Window *window, bool vsync, bool vk_validation) {
     if (!create_swapchain_and_targets(dw, dh)) goto fail;
 
     s_inited = true;
-    printf("[RHI:VK] Initialized on %s (API %u.%u, max_tex=%d, blit_present=%d, depth_fmt=%d, npot=1)\n",
+    printf("[RHI:VK] Initialized on %s (API %u.%u, max_tex=%d, blit_present=%d, depth_fmt=%d, npot=1, fse_disallowed=%d)\n",
            s_phys_props.deviceName,
            VK_VERSION_MAJOR(s_phys_props.apiVersion),
            VK_VERSION_MINOR(s_phys_props.apiVersion),
-           s_max_tex_size, s_sw_can_blit ? 1 : 0, (int)s_depth_fmt);
+           s_max_tex_size, s_sw_can_blit ? 1 : 0, (int)s_depth_fmt, s_has_fse ? 1 : 0);
     return true;
 
 fail:
