@@ -1140,10 +1140,152 @@ static void pack_to_rgba_staging(uint8_t *dst, int w, int h, RhiTexFormat fmt,
     }
 }
 
+/* Deferred off-frame texture upload queue (batches zone-switch tile loads) */
+typedef struct {
+    RhiTex tex;
+    int x, y, w, h, d;
+    size_t off;
+    size_t bytes;
+} DeferTexUpload;
+
+#define DEFER_FLUSH_BYTES (24u * 1024u * 1024u)
+#define DEFER_FLUSH_OPS   512
+
+static uint8_t *s_defer_cpu = NULL;
+static size_t s_defer_cpu_len = 0;
+static size_t s_defer_cpu_cap = 0;
+static DeferTexUpload *s_defer_ops = NULL;
+static int s_defer_count = 0;
+static int s_defer_cap = 0;
+static unsigned long long s_stat_deferred_uploads = 0;
+static unsigned long long s_stat_deferred_batches = 0;
+
+static void record_deferred_ops(VkCommandBuffer cmd, VkBuffer src_buf, VkDeviceSize base_off) {
+    for (int i = 0; i < s_defer_count; i++) {
+        const DeferTexUpload *op = &s_defer_ops[i];
+        if (!op->tex || op->tex > MAX_TEX_SLOTS) continue;
+        VkTexObj *t = &s_tex[op->tex - 1];
+        if (!t->used) continue;
+
+        VkPipelineStageFlags src_st = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        VkAccessFlags src_ac = 0;
+        if (t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            src_st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            src_ac = VK_ACCESS_SHADER_READ_BIT;
+        } else if (t->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            src_st = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            src_ac = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        } else if (t->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            src_st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            src_ac = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        }
+        transition_image(cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         t->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         src_st, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         src_ac, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+
+        VkBufferImageCopy reg = {0};
+        reg.bufferOffset = base_off + (VkDeviceSize)op->off;
+        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        reg.imageSubresource.layerCount = 1;
+        reg.imageOffset.x = op->x;
+        reg.imageOffset.y = op->y;
+        reg.imageExtent.width = (uint32_t)op->w;
+        reg.imageExtent.height = (uint32_t)op->h;
+        reg.imageExtent.depth = (uint32_t)op->d;
+        pfn_vkCmdCopyBufferToImage(cmd, src_buf, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+        transition_image(cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, 0);
+        t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+}
+
+static void flush_deferred_uploads_sync(void) {
+    if (s_defer_count <= 0) return;
+    if (s_defer_cpu_len > 0 && ensure_staging(s_defer_cpu_len)) {
+        memcpy(s_stage_map, s_defer_cpu, s_defer_cpu_len);
+        VkCommandBuffer cmd = begin_immediate();
+        record_deferred_ops(cmd, s_stage_buf, 0);
+        submit_immediate_and_free(cmd);
+        s_stat_deferred_batches++;
+        maybe_shrink_staging();
+    }
+    s_defer_count = 0;
+    s_defer_cpu_len = 0;
+}
+
+static void flush_deferred_uploads_to_frame(FrameCtx *f) {
+    if (s_defer_count <= 0) return;
+    size_t off = (f->stage_off + 15u) & ~(size_t)15u;
+    if (off + s_defer_cpu_len > f->stage_cap) {
+        size_t need = (s_defer_cpu_len > f->stage_cap) ? s_defer_cpu_len : f->stage_cap * 2;
+        if (!grow_ring_buffer(&f->stage_buf, &f->stage_mem, &f->stage_map, &f->stage_cap,
+                              need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+            flush_deferred_uploads_sync();
+            return;
+        }
+        off = 0;
+    }
+    if (s_defer_cpu_len > 0) {
+        memcpy(f->stage_map + off, s_defer_cpu, s_defer_cpu_len);
+    }
+    begin_frame_cmd_if_needed();
+    record_deferred_ops(f->cmd, f->stage_buf, (VkDeviceSize)off);
+    f->stage_off = off + s_defer_cpu_len;
+    s_stat_deferred_batches++;
+    s_defer_count = 0;
+    s_defer_cpu_len = 0;
+}
+
+static bool queue_deferred_upload(RhiTex tex, int x, int y, int w, int h, int d,
+                                  RhiTexFormat fmt, const void *pixels, int row_pitch, size_t bytes) {
+    size_t aligned_off = (s_defer_cpu_len + 15u) & ~(size_t)15u;
+    if (aligned_off + bytes > s_defer_cpu_cap) {
+        size_t new_cap = s_defer_cpu_cap ? s_defer_cpu_cap * 2 : (4u * 1024u * 1024u);
+        while (new_cap < aligned_off + bytes) new_cap *= 2;
+        uint8_t *nb = (uint8_t *)realloc(s_defer_cpu, new_cap);
+        if (!nb) return false;
+        s_defer_cpu = nb;
+        s_defer_cpu_cap = new_cap;
+    }
+    if (s_defer_count >= s_defer_cap) {
+        int new_op_cap = s_defer_cap ? s_defer_cap * 2 : 128;
+        DeferTexUpload *no = (DeferTexUpload *)realloc(s_defer_ops, (size_t)new_op_cap * sizeof(DeferTexUpload));
+        if (!no) return false;
+        s_defer_ops = no;
+        s_defer_cap = new_op_cap;
+    }
+    pack_to_rgba_staging(s_defer_cpu + aligned_off, w, h, fmt, pixels, row_pitch);
+    DeferTexUpload *op = &s_defer_ops[s_defer_count++];
+    op->tex = tex;
+    op->x = x; op->y = y; op->w = w; op->h = h; op->d = d;
+    op->off = aligned_off;
+    op->bytes = bytes;
+    s_defer_cpu_len = aligned_off + bytes;
+    s_stat_deferred_uploads++;
+
+    if (s_defer_cpu_len >= DEFER_FLUSH_BYTES || s_defer_count >= DEFER_FLUSH_OPS) {
+        flush_deferred_uploads_sync();
+    }
+    return true;
+}
+
 static void upload_tex_region(VkTexObj *t, int x, int y, int w, int h, int d,
                               RhiTexFormat fmt, const void *pixels, int row_pitch) {
     if (!pixels || w <= 0 || h <= 0 || d <= 0) return;
     size_t bytes = (size_t)w * (size_t)h * (size_t)d * 4;
+
+    /* Deferred batch upload when outside an active frame (zone-switch tile loads) */
+    if (s_frame_depth == 0 && !t->is_3d && bytes <= ASYNC_UPLOAD_MAX_BYTES) {
+        RhiTex tex_id = (RhiTex)((t - s_tex) + 1);
+        if (queue_deferred_upload(tex_id, x, y, w, h, d, fmt, pixels, row_pitch, bytes)) {
+            return;
+        }
+        goto sync_fallback;
+    }
 
     /* Async per-frame staging ring upload: zero vkQueueSubmit / zero vkWaitForFences */
     if (s_frame_depth > 0 && !t->is_3d && bytes <= ASYNC_UPLOAD_MAX_BYTES) {
@@ -1202,6 +1344,7 @@ static void upload_tex_region(VkTexObj *t, int x, int y, int w, int h, int d,
     }
 
 sync_fallback:
+    if (s_defer_count > 0) flush_deferred_uploads_sync();
     if (!ensure_staging(bytes)) return;
 
     if (t->is_3d) {
@@ -1363,6 +1506,9 @@ static void vk_tex_destroy(RhiTex tex) {
     if (!tex || tex > MAX_TEX_SLOTS) return;
     VkTexObj *t = &s_tex[tex - 1];
     if (!t->used) return;
+    for (int i = 0; i < s_defer_count; i++) {
+        if (s_defer_ops[i].tex == tex) s_defer_ops[i].tex = 0;
+    }
     flush_batch();
     for (int u = 0; u < 4; u++) {
         if (s_bound_tex[u] == tex) s_bound_tex[u] = 0;
@@ -1397,6 +1543,7 @@ static void vk_tex_read_pixels(RhiTex tex, RhiTexFormat fmt, void *out_pixels) {
     if (!tex || tex > MAX_TEX_SLOTS || !out_pixels) return;
     VkTexObj *t = &s_tex[tex - 1];
     if (!t->used) return;
+    if (s_defer_count > 0) flush_deferred_uploads_sync();
     flush_batch();
     if (s_rp_active) end_rp();
     size_t rgba_bytes = (size_t)t->w * (size_t)t->h * 4;
@@ -1650,6 +1797,7 @@ static void flush_out_of_frame_cmd(void) {
 
 static void vk_fbo_bind(RhiFbo fbo) {
     if (s_bound_fbo == fbo) return;
+    if (fbo != 0 && s_defer_count > 0) flush_deferred_uploads_sync();
     if (s_rp_active) end_rp();
     s_bound_fbo = fbo;
     if (fbo == 0 && s_frame_depth == 0 && s_cmd_recording) {
@@ -1665,6 +1813,7 @@ static void vk_set_viewport(int x, int y, int w, int h);
 
 static void vk_fbo_begin_texture(RhiTex tex, int w, int h) {
     if (!tex || tex > MAX_TEX_SLOTS || !s_tex[tex - 1].used) return;
+    if (s_defer_count > 0) flush_deferred_uploads_sync();
     if (s_frame_depth == 0 && !s_cmd_recording) {
         FrameCtx *f = &s_frames[s_cur_frame];
         pfn_vkWaitForFences(s_dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
@@ -2344,6 +2493,7 @@ static VkDescriptorSet alloc_and_write_dset(FrameCtx *f, VkProgObj *p, uint32_t 
 
 static void vk_draw_vertices(RhiPrimType prim, const RhiVertex *verts, int count) {
     if (!verts || count <= 0) return;
+    if (s_frame_depth == 0 && s_defer_count > 0) flush_deferred_uploads_sync();
     ensure_rp_active();
     FrameCtx *f = &s_frames[s_cur_frame];
 
@@ -2462,6 +2612,9 @@ static void vk_begin_frame(void) {
     s_batch_active = false;
     s_screen_dirty_clear = true;
     (void)s_screen_dirty_clear;
+    if (s_defer_count > 0) {
+        flush_deferred_uploads_to_frame(f);
+    }
 }
 
 static void record_present_to_swapchain(VkCommandBuffer cmd, uint32_t img_idx) {
@@ -2615,6 +2768,7 @@ static void vk_flush(void) {
  * ============================================================================ */
 static void vk_read_screen_rgb(int x, int y, int w, int h, void *out_rgb) {
     if (!out_rgb || w <= 0 || h <= 0 || s_scr_col_img == VK_NULL_HANDLE) return;
+    if (s_defer_count > 0) flush_deferred_uploads_sync();
     end_rp();
     if (s_cmd_recording) {
         FrameCtx *f = &s_frames[s_cur_frame];
@@ -2658,6 +2812,7 @@ static void vk_read_screen_rgb(int x, int y, int w, int h, void *out_rgb) {
 
 static void vk_copy_screen_to_tex(RhiTex dst_tex, int w, int h) {
     if (!dst_tex || dst_tex > MAX_TEX_SLOTS || !s_tex[dst_tex - 1].used) return;
+    if (s_defer_count > 0) flush_deferred_uploads_sync();
     end_rp();
     if (s_cmd_recording) {
         FrameCtx *f = &s_frames[s_cur_frame];
@@ -3260,6 +3415,10 @@ static void vk_shutdown(void) {
     } else {
         printf("[RHI:VK] Shutdown clean (validation_errors=0)\n");
     }
+    printf("[RHI:VK] deferred_uploads=%llu deferred_batches=%llu\n",
+           s_stat_deferred_uploads, s_stat_deferred_batches);
+    free(s_defer_cpu); s_defer_cpu = NULL; s_defer_cpu_len = 0; s_defer_cpu_cap = 0;
+    free(s_defer_ops); s_defer_ops = NULL; s_defer_count = 0; s_defer_cap = 0;
     for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         drain_retired(&s_frames[i]);
         if (s_frames[i].vert_map) pfn_vkUnmapMemory(s_dev, s_frames[i].vert_mem);

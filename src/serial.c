@@ -29,6 +29,8 @@
 #include "main.h"
 #include "physfs.h"
 #include "physfsrwops.h"
+#include <math.h>
+#include <stdint.h>
 
 /********************************************************************
  ** Save thread
@@ -155,6 +157,15 @@ void finish_zip(const char *zipname)
 
 int thread_save(void *data)
 {
+	int opt_compress_level = 1; /* Z_BEST_SPEED for fast background saves */
+	{
+		const char *env_lvl = getenv("TE4_SAVE_COMPRESSION");
+		if (env_lvl && *env_lvl) {
+			int v = atoi(env_lvl);
+			if (v >= 0 && v <= 9) opt_compress_level = v;
+		}
+	}
+
 	while (1)
 	{
 		SDL_SemWait(main_save->wait_iqueue);
@@ -187,14 +198,6 @@ int thread_save(void *data)
 
 			/* Init the zip entry */
 			int err=0;
-			int opt_compress_level = 1; /* Z_BEST_SPEED for fast background saves */
-			{
-				const char *env_lvl = getenv("TE4_SAVE_COMPRESSION");
-				if (env_lvl && *env_lvl) {
-					int v = atoi(env_lvl);
-					if (v >= 0 && v <= 9) opt_compress_level = v;
-				}
-			}
 			zip_fileinfo zi;
 			unsigned long crcFile=0;
 			zi.tmz_date.tm_sec = zi.tmz_date.tm_min = zi.tmz_date.tm_hour =
@@ -383,17 +386,48 @@ static int tbl_dump_function(lua_State *L, const void* p, size_t sz, void* ud)
 	return 0;
 }
 
+static size_t fast_i64_to_str(int64_t v, char *buf)
+{
+	char tmp[24];
+	int n = 0;
+	bool neg = (v < 0);
+	uint64_t u = neg ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
+	if (u == 0) {
+		buf[0] = '0';
+		return 1;
+	}
+	while (u > 0) {
+		tmp[n++] = (char)('0' + (u % 10ULL));
+		u /= 10ULL;
+	}
+	size_t out = 0;
+	if (neg) buf[out++] = '-';
+	while (n > 0) buf[out++] = tmp[--n];
+	return out;
+}
+
 static void tbl_basic_serialize(lua_State *L, serial_type *s, int type, int idx)
 {
 	if (type == LUA_TBOOLEAN) {
 		if (lua_toboolean(L, idx)) { writeTblFixed(s, "true", 4); }
 		else { writeTblFixed(s, "false", 5); }
 	} else if (type == LUA_TNUMBER) {
-		lua_pushvalue(L, idx);
-		size_t len;
-		const char *n = lua_tolstring(L, -1, &len);
-		writeTblFixed(s, n, len);
-		lua_pop(L, 1);
+		double d = lua_tonumber(L, idx);
+		if (d != d) {
+			writeTblFixed(s, "(0/0)", 5);
+		} else if (d == HUGE_VAL) {
+			writeTblFixed(s, "(1/0)", 5);
+		} else if (d == -HUGE_VAL) {
+			writeTblFixed(s, "(-1/0)", 6);
+		} else if (d >= -9007199254740992.0 && d <= 9007199254740992.0 && (double)(int64_t)d == d && !(d == 0.0 && signbit(d))) {
+			char nbuf[32];
+			size_t nlen = fast_i64_to_str((int64_t)d, nbuf);
+			writeTblFixed(s, nbuf, (long)nlen);
+		} else {
+			char nbuf[48];
+			int nlen = snprintf(nbuf, sizeof(nbuf), "%.14g", d);
+			if (nlen > 0) writeTblFixed(s, nbuf, (long)nlen);
+		}
 	} else if (type == LUA_TSTRING) {
 		size_t len;
 		const char *str = lua_tolstring(L, idx, &len);

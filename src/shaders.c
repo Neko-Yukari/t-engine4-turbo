@@ -99,8 +99,13 @@ static int program_new(lua_State *L)
 static int program_free(lua_State *L)
 {
 	shader_type *p = (shader_type *)lua_touserdata(L, 1);
+	if (!p) {
+		lua_pushnumber(L, 1);
+		return 1;
+	}
 	printf("Deleting shader %u (is clone %d)\n", (unsigned)p->shader, p->clone);
-	if (!p->clone) rhi_program_destroy((RhiProgram)p->shader);
+	if (!p->clone && p->shader) rhi_program_destroy((RhiProgram)p->shader);
+	p->shader = 0;
 	while (p->reset_uniforms) {
 		shader_reset_uniform *ru = p->reset_uniforms;
 		p->reset_uniforms = p->reset_uniforms->next;

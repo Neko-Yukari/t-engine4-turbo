@@ -11,12 +11,7 @@ set(LJ_LOAD "${LUAJIT_SRC_DIR}/lj_load.c")
 file(READ "${LJ_LOAD}" content)
 string(REPLACE "\r\n" "\n" content "${content}")
 
-if(NOT content MATCHES "PHYSFS_openRead")
-    string(REPLACE
-        "#include <stdio.h>\n"
-        "#include <stdio.h>\n#include \"physfs.h\"\n"
-        content "${content}")
-
+if(NOT content MATCHES "te4_physfs_loadfilex")
     string(REPLACE
 "typedef struct FileReaderCtx {
   FILE *fp;
@@ -66,49 +61,20 @@ LUALIB_API int luaL_loadfilex(lua_State *L, const char *filename,
   }
   return status;
 }"
-"typedef struct FileReaderCtx {
-  PHYSFS_File *fp;
-  char buf[32768];
-} FileReaderCtx;
-
-static const char *reader_file(lua_State *L, void *ud, size_t *size)
-{
-  FileReaderCtx *ctx = (FileReaderCtx *)ud;
-  UNUSED(L);
-  if (PHYSFS_eof(ctx->fp)) return NULL;
-  *size = (size_t)PHYSFS_read(ctx->fp, ctx->buf, 1, sizeof(ctx->buf));
-  return *size > 0 ? ctx->buf : NULL;
-}
+"extern int te4_physfs_loadfilex(lua_State *L, const char *filename, const char *mode);
 
 LUALIB_API int luaL_loadfilex(lua_State *L, const char *filename,
 \t\t\t      const char *mode)
 {
-  FileReaderCtx ctx;
-  int status;
-  const char *chunkname;
-  if (!filename) {
-    lua_pushliteral(L, \"stdin loading not supported\");
-    return LUA_ERRFILE;
-  }
-  ctx.fp = PHYSFS_openRead(filename);
-  if (ctx.fp == NULL) {
-    lua_pushfstring(L, \"cannot open %s: %s\", filename, PHYSFS_getLastError());
-    return LUA_ERRFILE;
-  }
-  chunkname = lua_pushfstring(L, \"@%s\", filename);
-  status = lua_loadx(L, reader_file, &ctx, chunkname, mode);
-  PHYSFS_close(ctx.fp);
-  L->top--;
-  copyTV(L, L->top-1, L->top);
-  return status;
+  return te4_physfs_loadfilex(L, filename, mode);
 }"
         content "${content}")
 
-    if(NOT content MATCHES "PHYSFS_openRead")
-        message(FATAL_ERROR "Failed to patch lj_load.c with PhysFS hooks!")
+    if(NOT content MATCHES "te4_physfs_loadfilex")
+        message(FATAL_ERROR "Failed to patch lj_load.c with te4_physfs_loadfilex!")
     endif()
     file(WRITE "${LJ_LOAD}" "${content}")
-    message(STATUS "Patched lj_load.c for PhysFS")
+    message(STATUS "Patched lj_load.c for PhysFS bytecode cache")
 endif()
 
 # 2. Patch lib_package.c -> readable() uses PHYSFS_exists()

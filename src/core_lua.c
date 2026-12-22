@@ -34,6 +34,7 @@
 #include "main.h"
 #include "useshader.h"
 #include "te4_profiler.h"
+#include "img_cache.h"
 #include "rhi/rhi.h"
 #include "core_lua.h"
 #include "utf8proc/utf8proc.h"
@@ -1761,7 +1762,7 @@ static int sdl_load_image(lua_State *L)
 	auxiliar_setclass(L, "sdl{surface}", -1);
 
 	TE4_PROF_BEGIN(_t_img);
-	*s = IMG_Load_RW(PHYSFSRWOPS_openRead(name), TRUE);
+	*s = te4_img_cache_load(name);
 	TE4_PROF_END(TE4_PROF_IMG_DECODE, _t_img);
 	if (!*s) return 0;
 
@@ -2613,8 +2614,10 @@ static int gl_fbo_posteffects(lua_State *L)
 		dstfbo = tmpfbo;
 	}
 
-	shader_type *s = (shader_type*)lua_touserdata(L, shad_idx);
-	useShader(s, fbo_final->w, fbo_final->h, w, h, 0, 0, 1, 1, 1, 1, 1, 1);
+	if (lua_isuserdata(L, shad_idx)) {
+		shader_type *s = (shader_type*)lua_touserdata(L, shad_idx);
+		useShader(s, fbo_final->w, fbo_final->h, w, h, 0, 0, 1, 1, 1, 1, 1, 1);
+	}
 	rhi_matrix_mode(RHI_MATRIX_PROJECTION);
 	rhi_pop_matrix();
 	rhi_matrix_mode(RHI_MATRIX_MODELVIEW);
@@ -2825,10 +2828,9 @@ static int sdl_get_png_screenshot(lua_State *L)
 	luaL_buffinit(L, &B);
 	png_set_write_fn(png_ptr, &B, png_write_data_fn, png_output_flush_fn);
 
+	bool is_save_thumb = (get_current_redraw_type() == redraw_type_savefile_screenshot);
 	png_set_compression_level(png_ptr, Z_BEST_SPEED);
-	png_set_filter(png_ptr, 0, PNG_FILTER_NONE | PNG_FILTER_SUB);
-	png_set_IHDR(png_ptr, info_ptr, width, height, 8, PNG_COLOR_TYPE_RGB,
-		PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+	png_set_filter(png_ptr, 0, is_save_thumb ? PNG_FILTER_NONE : (PNG_FILTER_NONE | PNG_FILTER_SUB));
 
 	image = (png_byte *)malloc(width * height * 3 * sizeof(png_byte));
 	if(image == NULL)
@@ -2838,7 +2840,39 @@ static int sdl_get_png_screenshot(lua_State *L)
 		return 0;
 	}
 
-	row_pointers = (png_bytep *)malloc(height * sizeof(png_bytep));
+	rhi_read_screen_rgb((int)x, (int)y, (int)width, (int)height, image);
+	screenshot_apply_gamma(image, width, height);
+
+	unsigned long out_w = width;
+	unsigned long out_h = height;
+	if (is_save_thumb && width >= 640 && height >= 480) {
+		unsigned long dw = width / 2;
+		unsigned long dh = height / 2;
+		png_byte *ds = (png_byte *)malloc(dw * dh * 3 * sizeof(png_byte));
+		if (ds) {
+			for (unsigned long row = 0; row < dh; row++) {
+				const png_byte *r0 = image + (row * 2) * width * 3;
+				const png_byte *r1 = r0 + width * 3;
+				png_byte *dst = ds + row * dw * 3;
+				for (unsigned long col = 0; col < dw; col++) {
+					size_t s0 = col * 6;
+					size_t s1 = s0 + 3;
+					dst[col * 3 + 0] = (png_byte)((r0[s0 + 0] + r0[s1 + 0] + r1[s0 + 0] + r1[s1 + 0]) >> 2);
+					dst[col * 3 + 1] = (png_byte)((r0[s0 + 1] + r0[s1 + 1] + r1[s0 + 1] + r1[s1 + 1]) >> 2);
+					dst[col * 3 + 2] = (png_byte)((r0[s0 + 2] + r0[s1 + 2] + r1[s0 + 2] + r1[s1 + 2]) >> 2);
+				}
+			}
+			free(image);
+			image = ds;
+			out_w = dw;
+			out_h = dh;
+		}
+	}
+
+	png_set_IHDR(png_ptr, info_ptr, out_w, out_h, 8, PNG_COLOR_TYPE_RGB,
+		PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+
+	row_pointers = (png_bytep *)malloc(out_h * sizeof(png_bytep));
 	if(row_pointers == NULL)
 	{
 		png_destroy_write_struct(&png_ptr, &info_ptr);
@@ -2848,12 +2882,9 @@ static int sdl_get_png_screenshot(lua_State *L)
 		return 0;
 	}
 
-	rhi_read_screen_rgb((int)x, (int)y, (int)width, (int)height, image);
-	screenshot_apply_gamma(image, width, height);
-
-	for (i = 0; i < height; i++)
+	for (i = 0; i < out_h; i++)
 	{
-		row_pointers[i] = (png_bytep)image + (height - 1 - i) * width * 3;
+		row_pointers[i] = (png_bytep)image + (out_h - 1 - i) * out_w * 3;
 	}
 
 	png_set_rows(png_ptr, info_ptr, row_pointers);

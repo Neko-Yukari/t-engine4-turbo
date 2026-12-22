@@ -149,6 +149,7 @@ static int map_object_free(lua_State *L)
 	if (obj->shader_ref != LUA_NOREF) {
 		luaL_unref(L, LUA_REGISTRYINDEX, obj->shader_ref);
 		obj->shader_ref = LUA_NOREF;
+		obj->shader = NULL;
 	}
 
 	lua_pushnumber(L, 1);
@@ -219,15 +220,16 @@ static int map_object_texture(lua_State *L)
 static int map_object_shader(lua_State *L)
 {
 	map_object *obj = (map_object*)auxiliar_checkclass(L, "core{mapobj}", 1);
-	if (!lua_isnil(L, 2)) {
+	if (obj->shader_ref != LUA_NOREF) {
+		luaL_unref(L, LUA_REGISTRYINDEX, obj->shader_ref);
+		obj->shader_ref = LUA_NOREF;
+		obj->shader = NULL;
+	}
+	if (lua_isuserdata(L, 2)) {
 		shader_type *s = (shader_type*)lua_touserdata(L, 2);
 		obj->shader = s;
 		lua_pushvalue(L, 2);
 		obj->shader_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-	} else {
-		luaL_unref(L, LUA_REGISTRYINDEX, obj->shader_ref);
-		obj->shader_ref = LUA_NOREF;
-		obj->shader = NULL;
 	}
 	return 0;
 }
@@ -310,6 +312,7 @@ static int map_object_set_move_anim(lua_State *L)
 
 	lua_is_hex(L);
 	int is_hex = luaL_checknumber(L, -1);
+	lua_pop(L, 1);
 
 	// If at rest use starting point
 	if (!obj->move_max)
@@ -654,6 +657,7 @@ static int map_new(lua_State *L)
 	map->shown_a = 1;
 
 	map->default_shader = NULL;
+	map->default_shader_ref = LUA_NOREF;
 
 	map->minimap = NULL;
 	map->mm_texture = 0;
@@ -779,6 +783,12 @@ static int map_free(lua_State *L)
 	if (map->grid_lines_colors) free(map->grid_lines_colors);
 	if (map->grid_lines_textures) free(map->grid_lines_textures);
 
+	if (map->default_shader_ref != LUA_NOREF) {
+		luaL_unref(L, LUA_REGISTRYINDEX, map->default_shader_ref);
+		map->default_shader_ref = LUA_NOREF;
+	}
+	map->default_shader = NULL;
+
 	luaL_unref(L, LUA_REGISTRYINDEX, map->mo_list_ref);
 
 	if (map->seens_texture) rhi_tex_destroy((RhiTex)map->seens_texture);
@@ -895,11 +905,16 @@ static int map_set_zoom(lua_State *L)
 static int map_set_default_shader(lua_State *L)
 {
 	map_type *map = (map_type*)auxiliar_checkclass(L, "core{map}", 1);
-	if (!lua_isnil(L, 2)) {
+	if (map->default_shader_ref != LUA_NOREF) {
+		luaL_unref(L, LUA_REGISTRYINDEX, map->default_shader_ref);
+		map->default_shader_ref = LUA_NOREF;
+		map->default_shader = NULL;
+	}
+	if (lua_isuserdata(L, 2)) {
 		shader_type *s = (shader_type*)lua_touserdata(L, 2);
 		map->default_shader = s;
-	} else {
-		map->default_shader = NULL;
+		lua_pushvalue(L, 2);
+		map->default_shader_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	}
 	return 0;
 }
@@ -1508,8 +1523,7 @@ void display_map_quad(lua_State *L, int *vert_idx, int *col_idx, map_type *map, 
 	float animdx = 0, animdy = 0;
 	float tlanimdx = 0, tlanimdy = 0;
 	if (m->display_last == DL_NONE) m->move_max = 0;
-	lua_is_hex(L);
-	int is_hex = luaL_checknumber(L, -1);
+	int is_hex = map->is_hex;
 	if (m->move_max)
 	{
 		m->move_step += nb_keyframes;
@@ -1760,6 +1774,9 @@ static int map_to_screen(lua_State *L)
 
 				if ((mo->on_seen && map->grids_seens[j*map->w+i]) || (mo->on_remember && (always_show || map->grids_remembers[i][j])) || mo->on_unknown)
 				{
+					int mo_ref = map->grids_ref[i][j][z];
+					bool pinned = (mo_ref != LUA_NOREF && mo_ref != 0);
+					if (pinned) lua_rawgeti(L, LUA_REGISTRYINDEX, mo_ref);
 					if (map->grids_seens[j*map->w+i])
 					{
 						display_map_quad(L, &vert_idx, &col_idx, map, x, y, dx, dy, z, mo, i, j, 1, map->grids_seens[j*map->w+i], nb_keyframes, always_show);
@@ -1768,6 +1785,7 @@ static int map_to_screen(lua_State *L)
 					{
 						display_map_quad(L, &vert_idx, &col_idx, map, x, y, dx, dy, z, mo, i, j, 1, 0, nb_keyframes, always_show);
 					}
+					if (pinned) lua_pop(L, 1);
 				}
 			}
 		}

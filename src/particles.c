@@ -160,9 +160,18 @@ static int particles_new(lua_State *L)
 	ps->particles = NULL;
 	ps->init = FALSE;
 	ps->texture = *texture;
+	lua_pushvalue(L, 5);
+	ps->texture_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	ps->shader = s;
+	if (s) {
+		lua_pushvalue(L, 6);
+		ps->shader_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	} else {
+		ps->shader_ref = LUA_NOREF;
+	}
 	ps->fboalter = fboalter;
 	ps->sub = NULL;
+	ps->sub_ref = LUA_NOREF;
 	ps->recompile = FALSE;
 
 	thread_add(ps);
@@ -174,15 +183,22 @@ static int particles_set_sub(lua_State *L)
 	particles_type *ps = (particles_type*)auxiliar_checkclass(L, "core{particles}", 1);
 	particles_type *subps = (particles_type*)auxiliar_checkclass(L, "core{particles}", 2);
 
+	if (ps->sub_ref != LUA_NOREF) {
+		luaL_unref(L, LUA_REGISTRYINDEX, ps->sub_ref);
+		ps->sub_ref = LUA_NOREF;
+	}
 	ps->sub = subps;
+	lua_pushvalue(L, 2);
+	ps->sub_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
 	return 0;
 }
 
 static void do_shift(particles_type *ps, float sx, float sy) {
+	if (!ps || !ps->lock) return;
 	SDL_mutexP(ps->lock);
 
-	if (ps->alive) {
+	if (ps->alive && ps->particles) {
 		int w;
 		for (w = 0; w < ps->nb; w++)
 		{
@@ -224,23 +240,64 @@ static int particles_shift(lua_State *L)
 static int particles_free(lua_State *L)
 {
 	particles_type *ps = (particles_type*)auxiliar_checkclass(L, "core{particles}", 1);
+
+	// Scrub any queued draw-last references to this particle system
+	particle_draw_last **pp = &pdls_head;
+	while (*pp) {
+		if ((*pp)->ps == ps) {
+			particle_draw_last *dead = *pp;
+			*pp = dead->next;
+			free(dead);
+		} else {
+			pp = &(*pp)->next;
+		}
+	}
+
+	// Enforce lock ordering: pt->lock -> ps->lock
 	plist *l = ps->l;
+	particle_thread *pt = (l && l->pt) ? l->pt : NULL;
+	if (pt) SDL_mutexP(pt->lock);
+	// Re-read ps->l under pt->lock in case thread_particle_die already detached it
+	l = ps->l;
 
-//	printf("Deleting particle from main lua state %x :: %x\n", (int)ps->l, (int)ps);
-
-	if (l && l->pt) SDL_mutexP(l->pt->lock);
+	SDL_mutex *ps_lock = ps->lock;
+	if (ps_lock) SDL_mutexP(ps_lock);
 
 	ps->alive = FALSE;
+	ps->init = FALSE;
 	if (l) l->ps = NULL;
 	ps->l = NULL;
-	SDL_DestroyMutex(ps->lock);
 
 	if (ps->texcoords) { free(ps->texcoords); ps->texcoords = NULL; }
 	if (ps->vertices) { free(ps->vertices); ps->vertices = NULL; }
 	if (ps->colors) { free(ps->colors); ps->colors = NULL; }
 	if (ps->particles) { free(ps->particles); ps->particles = NULL; }
+	if (ps->args) { free((char*)ps->args); ps->args = NULL; }
+	if (ps->name_def) { free((char*)ps->name_def); ps->name_def = NULL; }
 
-	if (l && l->pt) SDL_mutexV(l->pt->lock);
+	ps->lock = NULL;
+	if (ps_lock) {
+		SDL_mutexV(ps_lock);
+		SDL_DestroyMutex(ps_lock);
+	}
+
+	if (pt) SDL_mutexV(pt->lock);
+
+	if (ps->texture_ref != LUA_NOREF) {
+		luaL_unref(L, LUA_REGISTRYINDEX, ps->texture_ref);
+		ps->texture_ref = LUA_NOREF;
+	}
+	if (ps->shader_ref != LUA_NOREF) {
+		luaL_unref(L, LUA_REGISTRYINDEX, ps->shader_ref);
+		ps->shader_ref = LUA_NOREF;
+	}
+	if (ps->sub_ref != LUA_NOREF) {
+		luaL_unref(L, LUA_REGISTRYINDEX, ps->sub_ref);
+		ps->sub_ref = LUA_NOREF;
+	}
+	ps->texture = 0;
+	ps->shader = NULL;
+	ps->sub = NULL;
 
 	lua_pushnumber(L, 1);
 	return 1;
@@ -418,10 +475,7 @@ static void particles_update(particles_type *ps, bool last, bool no_update)
 // Runs into main thread
 static void particles_draw(particles_type *ps, float x, float y, float zoom) 
 {
-	if (!ps->alive || !ps->vertices || !ps->colors || !ps->texcoords) return;
-	GLfloat *vertices = ps->vertices;
-	GLfloat *colors = ps->colors;
-	GLshort *texcoords = ps->texcoords;
+	if (!ps || !ps->lock) return;
 
 	if (x < -10000) x = -10000;
 	if (x > 10000) x = 10000;
@@ -429,6 +483,14 @@ static void particles_draw(particles_type *ps, float x, float y, float zoom)
 	if (y > 10000) y = 10000;
 
 	SDL_mutexP(ps->lock);
+
+	if (!ps->alive || !ps->texture || !ps->vertices || !ps->colors || !ps->texcoords) {
+		SDL_mutexV(ps->lock);
+		return;
+	}
+	GLfloat *vertices = ps->vertices;
+	GLfloat *colors = ps->colors;
+	GLshort *texcoords = ps->texcoords;
 
 	if (ps->blend_mode == BLEND_SHINY) rhi_set_blend(RHI_BLEND_SHINY);
 	else if (ps->blend_mode == BLEND_ADDITIVE) rhi_set_blend(RHI_BLEND_ADDITIVE);
@@ -1013,15 +1075,18 @@ plist * thread_particle_die(particle_thread *pt, plist *l)
 
 	if (ps)
 	{
+		SDL_mutex *ps_lock = ps->lock;
+		if (ps_lock) SDL_mutexP(ps_lock);
 		if (ps->texcoords) { free(ps->texcoords); ps->texcoords = NULL; }
 		if (ps->vertices) { free(ps->vertices); ps->vertices = NULL; }
 		if (ps->colors) { free(ps->colors); ps->colors = NULL; }
 		if (ps->particles) { free(ps->particles); ps->particles = NULL; }
-		if (ps->args) { free(ps->args); ps->args = NULL; }
-		if (ps->name_def) { free(ps->name_def); ps->name_def = NULL; }
+		if (ps->args) { free((char*)ps->args); ps->args = NULL; }
+		if (ps->name_def) { free((char*)ps->name_def); ps->name_def = NULL; }
 		ps->init = FALSE;
 		ps->alive = FALSE;
 		ps->l = NULL;
+		if (ps_lock) SDL_mutexV(ps_lock);
 	}
 
 	free(l);

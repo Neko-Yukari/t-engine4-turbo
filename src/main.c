@@ -43,6 +43,8 @@
 #include "wfc/lua_wfc_external.h"
 #include "getself.h"
 #include "music.h"
+#include "img_cache.h"
+#include "bc_cache.h"
 #include "serial.h"
 #include "profile.h"
 #include "te4_profiler.h"
@@ -1436,6 +1438,8 @@ void boot_lua(int state, bool rebooting, int argc, char *argv[])
 			current_keyhandler = LUA_NOREF;
 			current_game = LUA_NOREF;
 			lua_close(L);
+			te4_img_cache_stop_prewarm();
+			te4_img_cache_clear();
 			PHYSFS_deinit();
 		}
 
@@ -1844,6 +1848,8 @@ int main(int argc, char *argv[])
 
 	{
 		TE4_PROF_BEGIN(_t_boot_wall);
+		te4_img_cache_init();
+		te4_bc_cache_init();
 		boot_lua(1, FALSE, argc, argv);
 
 		TE4_PROF_BEGIN(_t_sdl_rhi);
@@ -2099,6 +2105,7 @@ int main(int argc, char *argv[])
 				lua_close(L);
 				free_particles_thread();
 				free_profile_thread();
+				te4_img_cache_stop_prewarm();
 				PHYSFS_deinit();
 				break;
 			}
@@ -2120,6 +2127,9 @@ int main(int argc, char *argv[])
 	rhi_shutdown();
 	deinit_openal();
 	printf("OpenAL shutdown complete\n");
+	te4_img_cache_stop_prewarm();
+	te4_img_cache_dump_stats();
+	te4_bc_cache_dump_stats();
 	printf("Thanks for having fun!\n");
 	te4_prof_dump("exit");
 

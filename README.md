@@ -33,6 +33,15 @@ A performance-focused Windows build and C/C++ engine fork of **T-Engine4 (v1.7.6
 7. **Dynamic `te4-steam.dll` Runtime Bridge (`src/steam_bridge.c`)**
    - Contains **zero** closed-source Valve Steamworks SDK code; resolves the C ABI exports of the game-shipped `te4-steam.dll` at runtime via `LoadLibraryA`.
    - Preserves Steam one-click launch, Steam Overlay, Steam Achievements, Steam session-ticket auto-login, Steam Cloud sync, and `te4.org` online hash validation. Gracefully falls back when `te4-steam.dll` is absent.
+8. **C↔Lua Lifetime & Concurrency Fixes (`src/particles.c`, `src/map.c`, `src/shaders.c`, `src/core_lua.c`)**
+   - Pins Lua references (`luaL_ref`) for particle `texture`, `shader`, and `sub` systems and map `default_shader`; clears dangling `pdls_head` entries in `particles_free` and `obj->shader` in `map_object_free`.
+   - Enforces consistent `pt->lock → ps->lock` ordering in `particles_free` and `thread_particle_die`, checks particle buffers under `ps->lock` in `particles_draw`, and pins map objects across display callbacks.
+   - Fixes Lua stack leaks in `display_map_quad` / `map_object_set_move_anim` and guards `program_free` and `gl_fbo_posteffects` against null/non-userdata shaders.
+9. **Zone-Switch, Cache & Save-Path Optimizations (`src/rhi/rhi_vk.c`, `src/img_cache.c`, `src/bc_cache.c`, `src/serial.c`, `src/core_lua.c`)**
+   - Batches off-frame Vulkan 2D texture uploads (`DeferTexUpload`, soft flush at 24 MB / 512 ops) instead of per-tile synchronous `vkQueueSubmit` + `vkWaitForFences` stalls.
+   - Adds a 192 MB decoded ABGR8888 image LRU cache (`TE4_IMG_CACHE_MB`) with a low-priority background prewarm thread (`TE4_IMG_PREWARM=0` disables) for `/data/gfx/shockbolt/*` tiles up to 75% budget.
+   - Adds a 32 MB thread-safe LuaJIT bytecode LRU cache (`TE4_BC_CACHE_MB`) hooked into `luaL_loadfilex`.
+   - Formats Lua numbers on the C stack during save serialization (eliminating temporary Lua strings), hoists `TE4_SAVE_COMPRESSION` out of the save-thread loop, and encodes savefile thumbnails (`cur.png`) with `PNG_FILTER_NONE` + 2×2 box downsampling (leaving F12 screenshots unchanged).
 
 ## Benchmarks
 
@@ -68,6 +77,25 @@ Windows 11, NVMe SSD, ToME4 1.7.6 with all 3 official DLCs + 10 addons:
 | Particle worker VMs per boot/reboot | 15 VMs | **4 VMs** | **-73% VM init** | — |
 | 32-bit Virtual Memory Limit | 2 GB | **4 GB (`LARGEADDRESSAWARE`)** | **2.0×** | — |
 
+### Zone-Switch & Save Pipeline (`v1.7.6-turbo.6` vs `v1.7.6-turbo.7`)
+
+Measured on Windows 11 (Intel Iris Xe laptop, NVMe SSD, ToME4 1.7.6, automated `wilderness → endless_rift+sanctuary → trollmire → eidolon-plane → saveGame() + forceWait()` on a Lv 24 save):
+
+| Metric | `turbo.6` | **`turbo.7`** | Delta |
+| :--- | ---: | ---: | ---: |
+| Total benchmark wall time | 18.06 s | **16.63 s** | **-7.9%** |
+| `Game.changeLevelReal` (4 transitions) | 5,169 ms | **4,564 ms** | **-11.7%** |
+| `zone_wilderness` | 1,951 ms | **1,586 ms** | **-18.7%** |
+| `zone_endless_rift_sanctuary` | 792 ms | **624 ms** | **-21.2%** |
+| `class.save` (5,722 calls) | 326 ms | **198 ms** | **-39.3%** |
+| `Savefile.saveObject` (11 calls) | 3,015 ms | **2,633 ms** | **-12.7%** |
+| `collectgarbage("collect")` (16 calls) | 1,563 ms | **1,390 ms** | **-11.1%** |
+| `Entity.loadList` (270 calls) | 1,264 ms | **1,110 ms** | **-12.2%** |
+| `cur.png` save thumbnail | 142,930 B | **23,669 B** | **-83.4%** |
+| Peak Working Set | 561.2 MB | **778.2 MB** | +217 MB |
+
+On the `turbo.7` run: `deferred_uploads=402` into `deferred_batches=46`, `IMG_CACHE hits=157 prewarmed=4664 used_mb=182.1`, `BC_CACHE hits=275 used_mb=14.54`, `validation_errors=0`.
+
 ## CLI Options & Environment Variables
 
 | Option / Variable | Description |
@@ -84,6 +112,9 @@ Windows 11, NVMe SSD, ToME4 1.7.6 with all 3 official DLCs + 10 addons:
 | `TE4_ZIP_CACHE_MB=<N>` | Override PhysFS ZIP LRU cache size in MB (default `20`). |
 | `TE4_NO_ZIP_CACHE=1` | Disable PhysFS ZIP LRU cache. |
 | `TE4_SAVE_COMPRESSION=<0..9>` | Override background save ZIP compression level (default `1`). |
+| `TE4_IMG_CACHE_MB=<N>` | Override decoded RGBA image LRU cache size in MB (default `192`, `0` disables). |
+| `TE4_IMG_PREWARM=0` | Disable low-priority background PNG prewarming. |
+| `TE4_BC_CACHE_MB=<N>` | Override LuaJIT bytecode LRU cache size in MB (default `32`, `0` disables). |
 
 ## Installation (Drop-in Replacement)
 

@@ -42,6 +42,9 @@ struct s_particles_type {
 	// Read only by main
 	GLuint texture;
 	shader_type *shader;
+	int texture_ref;
+	int shader_ref;
+	int sub_ref;
 
 	// W by main, R by thread
 	const char *name_def;

@@ -88,6 +88,7 @@ typedef struct {
 	int seens_map_w, seens_map_h;
 
 	shader_type *default_shader;
+	int default_shader_ref;
 
 	int *z_callbacks;
 
