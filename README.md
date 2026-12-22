@@ -1,10 +1,8 @@
-# xT-Engine4 Turbo (1.7.6)
+# T-Engine4 Turbo (1.7.6)
 
 A performance-focused Windows build and C/C++ engine fork of **T-Engine4 (v1.7.6)** for *Tales of Maj'Eyal (ToME4)*.
 
-Designed to work alongside [**Faster ToME4**](https://te4.org/games/addons/tome/faster) (by `yutio888`):
-- **Faster ToME4** optimizes runtime Lua behavior (save snapshot cloning, FBO GC stalls, particle/memory leaks, UI batching).
-- **T-Engine4 Turbo** targets the **C/C++ engine bottlenecks** that Lua addons cannot reach: rendering backend, windowing/audio stack, archive I/O, compression, serialization, and VM memory footprint.
+**T-Engine4 Turbo** targets the **C/C++ engine bottlenecks** of T-Engine4 1.7.6: rendering backend, windowing/audio stack, archive I/O, compression, serialization, and VM memory footprint.
 
 ## Key Engine Optimizations
 
@@ -91,7 +89,6 @@ Windows 11, NVMe SSD, ToME4 1.7.6 with all 3 official DLCs + 10 addons:
 
 1. Back up your original `t-engine.exe` in your Tales of Maj'Eyal folder (e.g., rename to `t-engine.orig.exe`).
 2. Copy the built `t-engine.exe` into the Tales of Maj'Eyal game directory alongside `OpenAL32.dll`, `bootstrap/`, and `game/`.
-3. Recommended: also install [**Faster ToME4**](https://te4.org/games/addons/tome/faster) into `game/addons/`.
 
 > **Steam users:** Launch directly from Steam as usual. To force OpenGL instead of Vulkan, add `--renderer opengl` to Steam Launch Options.
 
