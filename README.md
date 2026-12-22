@@ -39,7 +39,7 @@ A performance-focused Windows build and C/C++ engine fork of **T-Engine4 (v1.7.6
    - Fixes Lua stack leaks in `display_map_quad` / `map_object_set_move_anim` and guards `program_free` and `gl_fbo_posteffects` against null/non-userdata shaders.
 9. **Zone-Switch, Cache & Save-Path Optimizations (`src/rhi/rhi_vk.c`, `src/img_cache.c`, `src/bc_cache.c`, `src/serial.c`, `src/core_lua.c`)**
    - Batches off-frame Vulkan 2D texture uploads (`DeferTexUpload`, soft flush at 24 MB / 512 ops) instead of per-tile synchronous `vkQueueSubmit` + `vkWaitForFences` stalls.
-   - Adds a 192 MB decoded ABGR8888 image LRU cache (`TE4_IMG_CACHE_MB`) with a low-priority background prewarm thread (`TE4_IMG_PREWARM=0` disables) for `/data/gfx/shockbolt/*` tiles up to 75% budget.
+   - Adds a 192 MB on-demand decoded ABGR8888 image LRU cache (`TE4_IMG_CACHE_MB`), with optional low-priority background prewarming for `/data/gfx/shockbolt/*` tiles (off by default; `TE4_IMG_PREWARM=1` enables).
    - Adds a 32 MB thread-safe LuaJIT bytecode LRU cache (`TE4_BC_CACHE_MB`) hooked into `luaL_loadfilex`.
    - Formats Lua numbers on the C stack during save serialization (eliminating temporary Lua strings), hoists `TE4_SAVE_COMPRESSION` out of the save-thread loop, and encodes savefile thumbnails (`cur.png`) with `PNG_FILTER_NONE` + 2×2 box downsampling (leaving F12 screenshots unchanged).
 
@@ -96,6 +96,8 @@ Measured on Windows 11 (Intel Iris Xe laptop, NVMe SSD, ToME4 1.7.6, automated `
 
 On the `turbo.7` run: `deferred_uploads=402` into `deferred_batches=46`, `IMG_CACHE hits=157 prewarmed=4664 used_mb=182.1`, `BC_CACHE hits=275 used_mb=14.54`, `validation_errors=0`.
 
+In `v1.7.6-turbo.8`, image prewarming is opt-in (`TE4_IMG_PREWARM=1`, cutting ~135 MB Peak WS and eliminating boot-time PhysFS lock contention) and the LuaJIT build flag is fixed so `LJ_52=0` (Lua 5.1 `coroutine.running()` parity).
+
 ## CLI Options & Environment Variables
 
 | Option / Variable | Description |
@@ -113,7 +115,7 @@ On the `turbo.7` run: `deferred_uploads=402` into `deferred_batches=46`, `IMG_CA
 | `TE4_NO_ZIP_CACHE=1` | Disable PhysFS ZIP LRU cache. |
 | `TE4_SAVE_COMPRESSION=<0..9>` | Override background save ZIP compression level (default `1`). |
 | `TE4_IMG_CACHE_MB=<N>` | Override decoded RGBA image LRU cache size in MB (default `192`, `0` disables). |
-| `TE4_IMG_PREWARM=0` | Disable low-priority background PNG prewarming. |
+| `TE4_IMG_PREWARM=1` | Enable optional low-priority background PNG prewarming (off by default). |
 | `TE4_BC_CACHE_MB=<N>` | Override LuaJIT bytecode LRU cache size in MB (default `32`, `0` disables). |
 
 ## Installation (Drop-in Replacement)

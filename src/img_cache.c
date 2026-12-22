@@ -40,7 +40,7 @@ static unsigned long long s_prewarmed = 0;
 static SDL_Thread *s_prewarm_thread = NULL;
 static SDL_atomic_t s_stop_prewarm;
 static bool s_prewarm_started = false;
-static bool s_prewarm_enabled = true;
+static bool s_prewarm_enabled = false;
 
 static uint64_t fnv1a_64(const char *s) {
     uint64_t h = 14695981039346656037ULL;
@@ -63,8 +63,8 @@ static void img_cache_init_locked(void) {
     }
     s_budget_bytes = (size_t)mb * 1024u * 1024u;
     const char *env_pw = getenv("TE4_IMG_PREWARM");
-    if (env_pw && strcmp(env_pw, "0") == 0) {
-        s_prewarm_enabled = false;
+    if (env_pw && strcmp(env_pw, "1") == 0) {
+        s_prewarm_enabled = true;
     }
     SDL_AtomicSet(&s_stop_prewarm, 0);
 }
